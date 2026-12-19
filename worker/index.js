@@ -8,7 +8,7 @@ import { cents } from '../shared/money.mjs';
 import { accountRecord, investmentHoldings, providerAccountKey } from '../shared/investments.mjs';
 import { addSafeCents, categoryFor, fromPlaid, hasLowConfidence, totals } from '../shared/reporting.mjs';
 import { applyChanges, applySyncPages } from '../shared/reconciliation.mjs';
-import { applyCategoryRules, matchingCategoryRules, refreshReviewFlags, markTransactionsReviewed, reconcileTransactionAutomation, seedDefaultCategoryRules, categoryRuleScore, needsReviewTransaction, reviewReasonLabel } from '../shared/rules.mjs';
+import { applyCategoryRules, matchingCategoryRules, refreshReviewFlags, markTransactionsReviewed, reconcileTransactionAutomation, seedDefaultCategoryRules, categoryRuleScore, needsReviewTransaction, reviewReasonLabel, buildReviewSuggestions } from '../shared/rules.mjs';
 import { eligibleCashAccounts, summarizeGoals } from '../shared/goals.mjs';
 import { amortizeFixedRate, compareAmortization, summarizeProperties } from '../shared/mortgages.mjs';
 import { calculateHomeScenario, SCENARIO_CALCULATION_VERSION, validateScenarioInput } from '../shared/scenarios.mjs';
@@ -371,7 +371,7 @@ async function prepareCsvImport(input,state){
   if(typeof input.csv!=='string'||input.csv.length>1_000_000||providedName.length>100||!accountColumn&&!providedName)throw apiError('Choose a CSV under 1 MB and enter a default account name, or map an Account column.');
   const name=providedName,accountId=name?'csv:'+await hash((input.profileId||'unassigned')+'\n'+name.normalize('NFKC').toLocaleLowerCase('en-US')):null,fileId=await hash((input.profileId||'unassigned')+'\n'+(accountColumn?'csv-account-column':'csv:'+accountId)+'\n'+input.csv);
   const options={columnMapping:input.columnMapping||{},dateFormat:input.dateFormat||'YYYY-MM-DD',amountMode:input.amountMode||'positive-spending',categoryMapping:input.categoryMapping||{},allowUnknownCategories:true};
-  const importCategories=categoryCatalog(state).filter(category=>['expense','income','transfer'].includes(category.kind)&&state.budgetItemSettings?.[category.id]?.itemType!=='allocation').map(category=>category.name);
+  const importCategories=categoryCatalog(state).filter(category=>['expense','income','transfer'].includes(category.kind)&&state.budgetItemSettings?.[category.id]?.itemType!=='allocation'&&(!input.profileId||category.system||(category.profileId||'peter')===input.profileId)).map(category=>category.name);
   const parsedRows=parseCSV(input.csv,importCategories,options),accountCache=new Map(),accounts=[];
   const rows=await Promise.all(parsedRows.map(async row=>{
     const accountName=row.accountName||name,key=accountName.normalize('NFKC').trim().replace(/\s+/g,' ').toLocaleLowerCase('en-US');
@@ -607,13 +607,20 @@ export default {
         for(const transaction of scoped.transactions||[]){if(!needsReviewTransaction(transaction)||(from&&transaction.date<from)||(to&&transaction.date>to))continue;const reason=reviewReasonLabel(transaction);counts.set(reason,(counts.get(reason)||0)+1);}
         const byReason=[...counts].map(([reason,count])=>({reason,count})).sort((a,b)=>b.count-a.count||a.reason.localeCompare(b.reason));return response({total:byReason.reduce((sum,row)=>sum+row.count,0),byReason});
       }
+      if(request.method==='GET'&&path==='/api/review-suggestions'){
+        const identity=typeof repository.readIdentity==='function'?await repository.readIdentity():(await repository.read()).state;if(!hasHouseholdAccess(identity,user,env))return response({error:'This dashboard belongs to another account.'},403);
+        const viewProfile=requestedViewProfile(url),limit=Math.min(500,Math.max(1,Number(url.searchParams.get('limit')||500)));if(!Number.isSafeInteger(limit))throw apiError('Choose a valid suggestion limit.');
+        const summary=typeof repository.reviewSuggestions==='function'?await repository.reviewSuggestions({viewProfile,limit}):buildReviewSuggestions(stateForProfile((await repository.read()).state,viewProfile).transactions||[],{limit});
+        return response({viewProfile,...summary});
+      }
       if(request.method==='GET'&&path==='/api/balance-history'){
         const identity=typeof repository.readIdentity==='function'?await repository.readIdentity():(await repository.read()).state;if(!hasHouseholdAccess(identity,user,env))return response({error:'This dashboard belongs to another account.'},403);
-        const viewProfile=requestedViewProfile(url),from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'';if(from&&!validDateOnly(from)||to&&!validDateOnly(to)||from&&to&&from>to)throw apiError('Choose a valid balance history date range.');
+        const viewProfile=requestedViewProfile(url),from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'',rawLimit=url.searchParams.get('limit'),limit=rawLimit===null?1000:Number(rawLimit);if(from&&!validDateOnly(from)||to&&!validDateOnly(to)||from&&to&&from>to)throw apiError('Choose a valid balance history date range.');if(!Number.isSafeInteger(limit)||limit<1||limit>5000)throw apiError('Choose a valid balance history limit.');
         let snapshots;
-        if(typeof repository.readBalanceHistory==='function')snapshots=await repository.readBalanceHistory({viewProfile,from,to});
-        else{const full=(await repository.read()).state,scoped=stateForProfile(full,viewProfile);snapshots=(scoped.balanceSheetSnapshots||[]).filter(snapshot=>(!from||snapshot.date>=from)&&(!to||snapshot.date<=to)).sort((a,b)=>String(a.date).localeCompare(String(b.date)));}
-        return response({viewProfile,from,to,snapshots});
+        if(typeof repository.readBalanceHistory==='function')snapshots=await repository.readBalanceHistory({viewProfile,from,to,limit:limit+1});
+        else{const full=(await repository.read()).state,scoped=stateForProfile(full,viewProfile);snapshots=(scoped.balanceSheetSnapshots||[]).filter(snapshot=>(!from||snapshot.date>=from)&&(!to||snapshot.date<=to)).sort((a,b)=>String(b.date).localeCompare(String(a.date))).slice(0,limit+1).reverse();}
+        const truncated=snapshots.length>limit;if(truncated)snapshots=snapshots.slice(snapshots.length-limit);
+        return response({viewProfile,from,to,limit,truncated,snapshots});
       }
       const budgetSummaryResponse=await handleBudgetSummaryRoute({request,path,url,repository,user,env,response,apiError,monthInReportingZone,validMonth,budgetActualsFromRows,budgetActuals,budgetRolloversFromRows,budgetRollovers,categoryCatalog,budgetTemplates,requestedViewProfile,stateForProfile,hasHouseholdAccess});
       if(budgetSummaryResponse)return budgetSummaryResponse;

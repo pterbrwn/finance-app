@@ -437,6 +437,8 @@ export async function runBrowserCase(name) {
       const row=page.locator('#transaction-table tr').filter({hasText:'Synthetic coffee'});await row.waitFor();assert.match(await row.innerText(),/4\.75/);
       await page.locator('#toggle-review').click();
       await page.locator('.review-inbox').waitFor();assert.match(await page.locator('.review-inbox').innerText(),/1 transaction needs a decision/,'the review inbox reports the remaining decision');
+      const reviewReasonButton=page.locator('.review-reason-filters button[data-review-reason]:not([data-review-reason=""])').first();await reviewReasonButton.waitFor();assert.match(await page.locator('.review-reason-filters').innerText(),/All reasons · 1/,'review reason counts render in the inbox');
+      const selectedReviewReason=await reviewReasonButton.getAttribute('data-review-reason');await reviewReasonButton.click();await page.waitForFunction(expected=>new URL(location.href).searchParams.get('reason')===expected,selectedReviewReason);await page.locator('[data-review-reason=""]').click();await page.waitForFunction(()=>!new URL(location.href).searchParams.has('reason'));
       await page.locator('#transaction-table tr').filter({hasText:'Synthetic coffee'}).locator('[data-accept-review]').click();
       await page.locator('#toast').filter({hasText:'Category accepted'}).waitFor();
       await page.locator('#undo-last-review').click();

@@ -8,6 +8,7 @@ export function readViewState(href, currentMonth, views) {
   const requestedMonth = params.get('month');
   const requestedView = params.get('page');
   const requestedYear = params.get('year');
+  const reviewReason = (params.get('reason') || '').slice(0, 120);
 
   return {
     view: views.includes(requestedView) ? requestedView : 'overview',
@@ -22,6 +23,7 @@ export function readViewState(href, currentMonth, views) {
     fromDate: (params.get('from') || '').slice(0, 10),
     toDate: (params.get('to') || '').slice(0, 10),
     reviewOnly: params.get('review') === 'true',
+    ...(reviewReason ? { reviewReason } : {}),
     transactionPageNumber: Math.max(1, Number(params.get('txpage')) || 1)
   };
 }
@@ -39,6 +41,7 @@ export function writeViewState(pathname, state, currentMonth) {
   if (state.fromDate) params.set('from', state.fromDate);
   if (state.toDate) params.set('to', state.toDate);
   if (state.reviewOnly) params.set('review', 'true');
+  if (state.reviewOnly && state.reviewReason) params.set('reason', state.reviewReason);
   if (state.view === 'transactions' && state.transactionPageNumber > 1) {
     params.set('txpage', String(state.transactionPageNumber));
   }

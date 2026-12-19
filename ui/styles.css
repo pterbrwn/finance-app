@@ -277,3 +277,7 @@ details.card>summary{cursor:pointer;font-weight:600;font-size:14px;min-height:32
 
 .sparkline{width:150px;height:34px;flex:0 0 auto}.account-history-list{display:grid;gap:8px}.account-history-row{display:grid;grid-template-columns:minmax(120px,1fr) 150px max-content;align-items:center;gap:12px;font-size:12px}.account-history-row b{font-variant-numeric:tabular-nums;text-align:right}
 @media(max-width:600px){.account-history-row{grid-template-columns:minmax(0,1fr) max-content;gap:4px 10px}.account-history-row .sparkline{grid-column:1/-1;width:100%}}
+
+.household-budget-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin:14px 0}.household-budget-summary>div{border:1px solid var(--border);border-radius:9px;padding:12px;min-width:0}.household-budget-summary small{display:block;color:var(--muted);font-size:11px;margin-bottom:5px;line-height:1.35}.household-budget-summary b{font-size:17px;letter-spacing:-.3px;white-space:nowrap}
+@media(max-width:1100px){.household-budget-summary{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:600px){.household-budget-summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.household-budget-summary b{font-size:15px}.household-budget-summary>div{padding:10px}}

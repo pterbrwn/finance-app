@@ -16,7 +16,7 @@ export function summarizeBalanceSheet(accounts=[],items=[],propertySummary={prop
     const type=String(account.type||'').toLowerCase(),subtype=String(account.subtype||'').toLowerCase(),debt=['credit','loan','liability','mortgage'].includes(type),assetLike=['asset','other'].includes(type);
     const kind=debt?'debts':type==='depository'||assetLike&&subtype==='cash'?'cash':['investment','retirement','hsa'].includes(type)||assetLike&&['401k','ira','brokerage','hsa'].includes(subtype)?'investments':assetLike?'otherAssets':null;
     if(!reason&&!kind)reason='unsupported account type';
-    if(reason){coverage.excludedAccounts++;if(reason==='non-USD balance')coverage.nonUsdAccounts++;if(reason==='unknown balance')coverage.unknownBalanceAccounts++;excludedAccounts.push({id:account.id,name:account.name,reason});continue;}
+    if(reason){coverage.excludedAccounts++;if(reason==='non-USD balance')coverage.nonUsdAccounts++;if(reason==='unknown balance')coverage.unknownBalanceAccounts++;excludedAccounts.push({id:account.id,name:account.name,type:account.type||null,subtype:account.subtype||null,profileId:account.profileId??null,currency:account.currency||null,reason});continue;}
     const item=account.itemId?itemById.get(account.itemId):null,observedAt=account.manual?account.balanceAsOf:account.balanceAsOf||item?.lastSuccess||item?.lastSync||null,stale=!isFreshObservation(observedAt,now,1);
     if(stale)coverage.staleAccounts++;
     const amount=kind==='debts'?Math.abs(account.balance):account.balance;totals[kind]=addSafeCents(totals[kind],amount,'Balance sheet account total');coverage.includedAccounts++;
@@ -36,6 +36,7 @@ export function summarizeBalanceSheet(accounts=[],items=[],propertySummary={prop
 }
 
 export function makeBalanceSheetSnapshot(summary,date,{source='manual'}={}){
-  const accounts=(summary.includedAccounts||[]).map(row=>({id:row.id,name:row.name,kind:row.kind,type:row.type||null,subtype:row.subtype||null,amount:row.amount,currency:row.currency||'USD',source:row.source,observedAt:row.observedAt||null,stale:!!row.stale}));
-  return{id:crypto.randomUUID(),date,recordedAt:new Date().toISOString(),source,totals:{...summary.totals},coverage:{...summary.coverage},incomplete:summary.incomplete,accounts};
+  const included=(summary.includedAccounts||[]).map(row=>({id:row.id,name:row.name,kind:row.kind,type:row.type||null,subtype:row.subtype||null,amount:row.amount,currency:row.currency||'USD',source:row.source,observedAt:row.observedAt||null,stale:!!row.stale,included:true}));
+  const excluded=(summary.excludedAccounts||[]).map(row=>({id:row.id,name:row.name,kind:null,type:row.type||null,subtype:row.subtype||null,amount:null,currency:row.currency||null,source:'Excluded',observedAt:null,stale:true,included:false,reason:row.reason||'excluded'}));
+  return{id:crypto.randomUUID(),date,recordedAt:new Date().toISOString(),source,totals:{...summary.totals},coverage:{...summary.coverage},incomplete:summary.incomplete,accounts:[...included,...excluded]};
 }

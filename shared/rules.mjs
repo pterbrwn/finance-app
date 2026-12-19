@@ -208,6 +208,34 @@ export function reviewReasonLabel(transaction) {
   return LEGACY_REVIEW_REASON;
 }
 
+export function reviewSuggestionKey(merchant) {
+  return String(merchant ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');
+}
+
+export function buildReviewSuggestions(transactions = [], { limit = 500 } = {}) {
+  const stats = new Map();
+  for (const transaction of transactions) {
+    if (!transaction || needsReviewTransaction(transaction)) continue;
+    const category = transaction.override || transaction.category;
+    if (!category || category === 'Other') continue;
+    const key = reviewSuggestionKey(transaction.merchant);
+    if (!key) continue;
+    const categoryId = transaction.overrideCategoryId || transaction.categoryId || '';
+    const identity = categoryId || category;
+    let entry = stats.get(key);
+    if (!entry) { entry = new Map(); stats.set(key, entry); }
+    const current = entry.get(identity) || { name: category, id: categoryId, count: 0, latest: '' };
+    current.count += 1;
+    if (String(transaction.date || '') > current.latest) current.latest = String(transaction.date || '');
+    entry.set(identity, current);
+  }
+  const ranked = [...stats].map(([merchant, entry]) => {
+    const best = [...entry.values()].sort((a, b) => b.count - a.count || b.latest.localeCompare(a.latest) || a.name.localeCompare(b.name))[0];
+    return { merchant, name: best.name, id: best.id, count: best.count };
+  }).sort((a, b) => b.count - a.count || a.merchant.localeCompare(b.merchant)).slice(0, Math.max(1, limit));
+  return { suggestions: Object.fromEntries(ranked.map(row => [row.merchant, { name: row.name, id: row.id, count: row.count }])), count: ranked.length };
+}
+
 export function reviewReasonFor(transaction, { counterLeg, ambiguous = false } = {}) {
   const category = transaction.override || transaction.category;
   if (category === 'Other') return 'Uncategorized';

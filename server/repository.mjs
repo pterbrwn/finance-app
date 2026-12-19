@@ -103,9 +103,9 @@ export function createStateRepository(store) {
     return {month,previousMonth,revision:Number.isSafeInteger(state.revision)?state.revision:0,current:summarize(month),previous:summarize(previousMonth),recent:currentRows.slice(0,6),transactionCount:currentRows.length};
   }
 
-  async function readBalanceHistory({viewProfile='combined',from='',to=''}={}) {
-    const { state } = await read();
-    return (state.balanceSheetSnapshots||[]).filter(snapshot=>(snapshot.viewProfile||'combined')===viewProfile&&(!from||snapshot.date>=from)&&(!to||snapshot.date<=to)).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+  async function readBalanceHistory({viewProfile='combined',from='',to='',limit=5000}={}) {
+    const { state } = await read(),safeLimit=Math.min(5000,Math.max(1,Number.isSafeInteger(limit)?limit:5000));
+    return (state.balanceSheetSnapshots||[]).filter(snapshot=>(snapshot.viewProfile||'combined')===viewProfile&&(!from||snapshot.date>=from)&&(!to||snapshot.date<=to)).sort((a,b)=>String(b.date).localeCompare(String(a.date))).slice(0,safeLimit).reverse();
   }
   return Object.freeze({ read, mutate, mutateWithOperation, readOperationResult, readBudgetHistory, readDashboard, readIdentity, readSyncJob, queryTransactions, queryMonthSummary, readBalanceHistory, readScenarios: async () => (await read()).state.scenarios || [] });
 }

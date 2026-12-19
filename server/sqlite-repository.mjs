@@ -5,7 +5,8 @@ import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { budgetRecordProjections, budgetRecordProjectionsForProfile, budgetRecordsFromProjections, normalizeBudgetRecord } from '../shared/budget-records.mjs';
 import { applyTransactionSplitsToRows } from '../shared/transaction-splits.mjs';
-import { addSafeCents } from '../shared/reporting.mjs';
+import { addSafeCents, hasLowConfidence } from '../shared/reporting.mjs';
+import { buildReviewSuggestions } from '../shared/rules.mjs';
 
 const MIGRATION_VERSION = 10;
 const TABLES = ['items', 'accounts', 'transactions', 'holdings'];
@@ -82,6 +83,7 @@ export async function openLedgerDatabase(path) {
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = FULL');
     db.function('ledger_casefold',{deterministic:true},value=>String(value??'').toLocaleLowerCase('en-US'));
+    db.function('ledger_low_confidence',{deterministic:true},value=>{try{return hasLowConfidence(JSON.parse(value))?1:0;}catch{return 0;}});
     if(existed&&currentVersion<MIGRATION_VERSION){
       const backupDirectory=join(dirname(filename),'backups');
       await mkdir(backupDirectory,{recursive:true,mode:0o700});await chmod(backupDirectory,0o700);
@@ -119,10 +121,10 @@ export async function openLedgerDatabase(path) {
     }
     if(MIGRATION_VERSION>=10){
       const row=db.prepare('SELECT payload_json FROM state_meta WHERE singleton=1').get(),metaState=row?JSON.parse(row.payload_json):{},legacySnapshots=Array.isArray(metaState.balanceSheetSnapshots)?metaState.balanceSheetSnapshots:[];
-      if(legacySnapshots.length){
+      if(legacySnapshots.length||Object.hasOwn(metaState,'balanceSheetSnapshots')){
         const insert=db.prepare(`INSERT INTO balance_history(id,snapshot_date,view_profile,recorded_at,source,payload_json) VALUES(?,?,?,?,?,?)
           ON CONFLICT(snapshot_date,view_profile) DO NOTHING`);
-        db.transaction(()=>{for(const snapshot of legacySnapshots){if(!snapshot||typeof snapshot.date!=='string'||!snapshot.date)continue;const viewProfile=snapshot.viewProfile||'combined';insert.run(snapshot.id||`legacy-${snapshot.date}-${viewProfile}`,snapshot.date,viewProfile,snapshot.recordedAt||new Date().toISOString(),snapshot.source||'manual',JSON.stringify(snapshot));}})();
+        db.transaction(()=>{for(const snapshot of legacySnapshots){if(!snapshot||typeof snapshot.date!=='string'||!snapshot.date)continue;const viewProfile=snapshot.viewProfile||'combined';insert.run(snapshot.id||`legacy-${snapshot.date}-${viewProfile}`,snapshot.date,viewProfile,snapshot.recordedAt||new Date().toISOString(),snapshot.source||'manual',JSON.stringify(snapshot));}delete metaState.balanceSheetSnapshots;db.prepare('UPDATE state_meta SET payload_json=? WHERE singleton=1').run(JSON.stringify(metaState));})();
       }
     }
     if(currentVersion>=8){
@@ -270,12 +272,16 @@ export function createSqliteRepository(db) {
       const id=`legacy-category-${createHash('sha256').update(normalized).digest('hex').slice(0,32)}`;statements.putCategory.run(id,name,normalized,'peter');
     }
   }
+  function loadRecentSnapshots(limit=12){
+    return db.prepare('SELECT payload_json FROM balance_history ORDER BY snapshot_date DESC,id DESC LIMIT ?').all(limit).reverse().map(row=>parse(row.payload_json));
+  }
   function load() {
     const meta = statements.meta.get();
     const state = meta ? parse(meta.payload_json) : { version: 1, owner: null, lastSync: null, lease: null, householdProfiles:[{id:'peter',label:'Peter'},{id:'maddie',label:'Maddie'},{id:'joint',label:'Joint'}] };
     for (const name of TABLES) state[name] = statements.rows[name].all().map(row => parse(row.payload_json));
     state.customCategories = db.prepare('SELECT DISTINCT name FROM custom_categories ORDER BY name').all().map(row => row.name);
     state.budgets = Object.fromEntries(db.prepare('SELECT category,amount FROM budgets ORDER BY category').all().map(row => [row.category, row.amount]));
+    state.balanceSheetSnapshots = loadRecentSnapshots();
     attachCanonicalBudgetRecords(state);
     attachProfilePlanStates(state);
     return state;
@@ -296,6 +302,7 @@ export function createSqliteRepository(db) {
     state.accounts=statements.rows.accounts.all().map(row=>parse(row.payload_json));
     state.transactions=statements.rows.transactions.all().map(row=>parse(row.payload_json));
     state.holdings=statements.rows.holdings.all().map(row=>parse(row.payload_json));
+    state.balanceSheetSnapshots=loadRecentSnapshots();
     return state;
   }
   function dashboardState() {
@@ -304,7 +311,7 @@ export function createSqliteRepository(db) {
     const {scenarios,goalAllocationLedger,categoryEditBatches,importBatches,mortgageSnapshots,operationResults,...meta}=source;
     const state={...meta,lastGoalAllocationUndo:[...(goalAllocationLedger||[])].reverse().find(entry=>!entry.undoneAt)||null,accounts:statements.rows.accounts.all().map(row=>parse(row.payload_json)),items:statements.rows.items.all().map(row=>{const {token,cursor,...item}=parse(row.payload_json);return item;}),holdings:statements.rows.holdings.all().map(row=>parse(row.payload_json))};
     state.goalAllocations=(state.goalAllocations||[]).filter(allocation=>allocation.active!==false);
-    state.balanceSheetSnapshots=(state.balanceSheetSnapshots||[]).slice(-12);
+    state.balanceSheetSnapshots=loadRecentSnapshots();
     state.customCategories=db.prepare('SELECT DISTINCT name FROM custom_categories ORDER BY name').all().map(row=>row.name);
     state.budgets=Object.fromEntries(db.prepare('SELECT category,amount FROM budgets ORDER BY category').all().map(row=>[row.category,row.amount]));
     attachCanonicalBudgetRecords(state);
@@ -320,7 +327,7 @@ export function createSqliteRepository(db) {
     return "coalesce(json_extract(transactions.payload_json,'$.profileId'),(SELECT json_extract(accounts.payload_json,'$.profileId') FROM accounts WHERE accounts.id=transactions.account_id))=?";
   }
   const reviewReasonSql=`coalesce(nullif(json_extract(payload_json,'$.reviewReason'),''),CASE WHEN coalesce(nullif(json_extract(payload_json,'$.override'),''),json_extract(payload_json,'$.category'))='Other' THEN 'Uncategorized' ELSE 'Review needed' END)`;
-  const reviewFlagSql="(json_extract(payload_json,'$.review')=1 OR (json_type(payload_json,'$.review') IS NULL AND ((json_type(payload_json,'$.confidence') IS NOT NULL AND CAST(json_extract(payload_json,'$.confidence') AS REAL)<0.5) OR coalesce(json_extract(payload_json,'$.override'),json_extract(payload_json,'$.category'))='Other')))";
+  const reviewFlagSql="(json_extract(payload_json,'$.review')=1 OR (json_type(payload_json,'$.review') IS NULL AND (ledger_low_confidence(payload_json)=1 OR coalesce(json_extract(payload_json,'$.override'),json_extract(payload_json,'$.category'))='Other')))";
   function reviewSummary({viewProfile='combined',from='',to=''}={}){
     const clauses=[reviewFlagSql],values=[];
     if(from){clauses.push("json_extract(payload_json,'$.date')>=?");values.push(from);}
@@ -439,7 +446,7 @@ export function createSqliteRepository(db) {
     validateState(state);
     markHouseholdProfileMigrationComplete(state);
     for (const name of [...TABLES, 'custom_categories', 'budgets', 'budget_templates', 'monthly_budgets']) statements.clear[name].run();
-    const { items = [], accounts = [], transactions = [], holdings = [], customCategories = [], budgets = {}, budgetTemplates = [], monthlyBudgets = {}, budgetRecords, budgetTemplateSchedules, monthlyBudgetSchedules, incomePlanTemplates, monthlyIncomePlans, monthlyBudgetOutlooks, profilePlanState, _budgetProfileId, _pendingOperation, _pendingBudgetHistory, ...meta } = state;
+    const { items = [], accounts = [], transactions = [], holdings = [], customCategories = [], budgets = {}, budgetTemplates = [], monthlyBudgets = {}, budgetRecords, budgetTemplateSchedules, monthlyBudgetSchedules, incomePlanTemplates, monthlyIncomePlans, monthlyBudgetOutlooks, profilePlanState, balanceSheetSnapshots, _budgetProfileId, _pendingOperation, _pendingBudgetHistory, ...meta } = state;
     statements.putMeta.run(json(meta));
     if(_pendingOperation)statements.putOperation.run(_pendingOperation.id,_pendingOperation.scope,_pendingOperation.payloadDigest,json(_pendingOperation.response),_pendingOperation.revision,_pendingOperation.createdAt);
     persistBudgetHistory(state);
@@ -458,7 +465,7 @@ export function createSqliteRepository(db) {
   const persistBudgetState = db.transaction(state => {
     validateState({ ...state, items: [], accounts: [], transactions: [], holdings: [] });
     markHouseholdProfileMigrationComplete(state);
-    const { items, accounts, transactions, holdings, customCategories, budgets, budgetTemplates, monthlyBudgets, budgetRecords, budgetTemplateSchedules, monthlyBudgetSchedules, incomePlanTemplates, monthlyIncomePlans, monthlyBudgetOutlooks, profilePlanState, _pendingOperation, _pendingBudgetHistory, _budgetProfileId, ...meta } = state;
+    const { items, accounts, transactions, holdings, customCategories, budgets, budgetTemplates, monthlyBudgets, budgetRecords, budgetTemplateSchedules, monthlyBudgetSchedules, incomePlanTemplates, monthlyIncomePlans, monthlyBudgetOutlooks, profilePlanState, balanceSheetSnapshots, _pendingOperation, _pendingBudgetHistory, _budgetProfileId, ...meta } = state;
     statements.putMeta.run(json(meta));
     if(_pendingOperation)statements.putOperation.run(_pendingOperation.id,_pendingOperation.scope,_pendingOperation.payloadDigest,json(_pendingOperation.response),_pendingOperation.revision,_pendingOperation.createdAt);
     persistBudgetHistory(state);
@@ -476,7 +483,7 @@ export function createSqliteRepository(db) {
   const persistOwnerState = db.transaction(state => {
     validateState({ ...state, transactions: [], holdings: [] });
     markHouseholdProfileMigrationComplete(state);
-    const { items, accounts, transactions, holdings, customCategories, budgets, budgetTemplates, monthlyBudgets, budgetRecords, budgetTemplateSchedules, monthlyBudgetSchedules, incomePlanTemplates, monthlyIncomePlans, monthlyBudgetOutlooks, profilePlanState, _pendingOperation, _pendingBudgetHistory, _budgetProfileId, ...meta } = state;
+    const { items, accounts, transactions, holdings, customCategories, budgets, budgetTemplates, monthlyBudgets, budgetRecords, budgetTemplateSchedules, monthlyBudgetSchedules, incomePlanTemplates, monthlyIncomePlans, monthlyBudgetOutlooks, profilePlanState, balanceSheetSnapshots, _pendingOperation, _pendingBudgetHistory, _budgetProfileId, ...meta } = state;
     statements.putMeta.run(json(meta));
     if(_pendingOperation)statements.putOperation.run(_pendingOperation.id,_pendingOperation.scope,_pendingOperation.payloadDigest,json(_pendingOperation.response),_pendingOperation.revision,_pendingOperation.createdAt);
     persistBudgetHistory(state);
@@ -485,7 +492,7 @@ export function createSqliteRepository(db) {
   });
   const importLegacy = db.transaction((state, checksum) => {
     if (statements.findImport.get(checksum)) return { imported: false };
-    const count = db.prepare('SELECT (SELECT COUNT(*) FROM state_meta)+(SELECT COUNT(*) FROM items)+(SELECT COUNT(*) FROM accounts)+(SELECT COUNT(*) FROM transactions)+(SELECT COUNT(*) FROM holdings)+(SELECT COUNT(*) FROM budgets)+(SELECT COUNT(*) FROM custom_categories)+(SELECT COUNT(*) FROM budget_templates)+(SELECT COUNT(*) FROM monthly_budgets)+(SELECT COUNT(*) FROM budget_records)+(SELECT COUNT(*) FROM budget_change_history)+(SELECT COUNT(*) FROM import_batches)+(SELECT COUNT(*) FROM operation_results) AS count').get().count;
+    const count = db.prepare('SELECT (SELECT COUNT(*) FROM state_meta)+(SELECT COUNT(*) FROM items)+(SELECT COUNT(*) FROM accounts)+(SELECT COUNT(*) FROM transactions)+(SELECT COUNT(*) FROM holdings)+(SELECT COUNT(*) FROM budgets)+(SELECT COUNT(*) FROM custom_categories)+(SELECT COUNT(*) FROM budget_templates)+(SELECT COUNT(*) FROM monthly_budgets)+(SELECT COUNT(*) FROM budget_records)+(SELECT COUNT(*) FROM budget_change_history)+(SELECT COUNT(*) FROM import_batches)+(SELECT COUNT(*) FROM operation_results)+(SELECT COUNT(*) FROM balance_history) AS count').get().count;
     if (count) throw new Error('Destination already contains records; refusing to merge an unreviewed import.');
     persist(state);
     const recordCounts = Object.fromEntries([...TABLES, 'customCategories'].map(name => [name, state[name]?.length ?? 0]));
@@ -508,7 +515,7 @@ export function createSqliteRepository(db) {
     for (const item of state.items || []) statements.upsertItem.run(item.id, json(item));
     for (const id of state._deleteAccountIds || []) db.prepare('DELETE FROM accounts WHERE id=?').run(id);
     for (const account of state.accounts || []) statements.upsertAccount.run(account.id, account.itemId ?? null, json(account));
-    const { transactions, items, accounts, holdings, _deleteAccountIds, customCategories, budgets, budgetTemplates, monthlyBudgets, budgetRecords, budgetTemplateSchedules, monthlyBudgetSchedules, _pendingOperation, _pendingBudgetHistory, ...meta } = state;
+    const { transactions, items, accounts, holdings, _deleteAccountIds, customCategories, budgets, budgetTemplates, monthlyBudgets, budgetRecords, budgetTemplateSchedules, monthlyBudgetSchedules, balanceSheetSnapshots, _pendingOperation, _pendingBudgetHistory, ...meta } = state;
     statements.putMeta.run(json(meta));
     if(_pendingOperation)statements.putOperation.run(_pendingOperation.id,_pendingOperation.scope,_pendingOperation.payloadDigest,json(_pendingOperation.response),_pendingOperation.revision,_pendingOperation.createdAt);
     persistCustomCategories(state);
@@ -526,11 +533,16 @@ export function createSqliteRepository(db) {
     async queryTransactions(query) { return queryTransactionPage(query); },
     async reviewCount(viewProfile = 'combined') { return queryTransactionPage({ review: true, limit: 1, viewProfile }).total; },
     async reviewSummary(query) { return reviewSummary(query); },
-    async readBalanceHistory({viewProfile='combined',from='',to=''}={}) {
-      const clauses=['view_profile=?'],values=[viewProfile];
+    async reviewSuggestions({viewProfile='combined',limit=500}={}) {
+      const values=[],owner=profileClause(viewProfile,values);
+      const rows=db.prepare(`SELECT payload_json FROM transactions ${owner?`WHERE ${owner}`:''}`).all(...values).map(row=>parse(row.payload_json));
+      return buildReviewSuggestions(rows,{limit});
+    },
+    async readBalanceHistory({viewProfile='combined',from='',to='',limit=5000}={}) {
+      const clauses=['view_profile=?'],values=[viewProfile],safeLimit=Math.min(5000,Math.max(1,Number.isSafeInteger(limit)?limit:5000));
       if(from){clauses.push('snapshot_date>=?');values.push(from);}
       if(to){clauses.push('snapshot_date<=?');values.push(to);}
-      return db.prepare(`SELECT payload_json FROM balance_history WHERE ${clauses.join(' AND ')} ORDER BY snapshot_date ASC LIMIT 5000`).all(...values).map(row=>parse(row.payload_json));
+      return db.prepare(`SELECT payload_json FROM balance_history WHERE ${clauses.join(' AND ')} ORDER BY snapshot_date DESC,id DESC LIMIT ?`).all(...values,safeLimit).reverse().map(row=>parse(row.payload_json));
     },
     async queryCategoryTransactionIds(categoryId,categoryName) { return queryCategoryTransactionIds(categoryId,categoryName); },
     async readBudgetAnalytics(month,viewProfile) { return queryBudgetAnalytics(month,viewProfile); },
