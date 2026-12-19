@@ -296,7 +296,7 @@ try{
   await incomeForm.getByRole('button',{name:'Save income'}).click();
   const incomePayload=(await incomeSaveRequest).postDataJSON(),incomeSaved=await incomeSaveResponse;assert.equal(incomeSaved.status(),200,JSON.stringify(incomePayload));assert.equal(incomePayload.amount,500000,'projected income is sent in integer cents');assert.equal((await incomeSaved.json()).amount,500000,'the saved income response is integer cents');
   assert.equal((await page.evaluate(async month=>fetch('/api/state').then(response=>response.json()).then(state=>state.incomePlanTemplates.find(row=>row.effectiveFrom===month)?.amount),selectedMonth)),500000,'recurring projected income persists in integer cents');
-  assert.match(await page.locator('.budget-income-summary').innerText(),/\$5,000\.00/,'the budget shows planned monthly income');
+  await page.locator('.budget-income-summary').getByText('$5,000.00',{exact:true}).first().waitFor();assert.match(await page.locator('.budget-income-summary').innerText(),/\$5,000\.00/,'the budget shows planned monthly income');
   const budgetForm=()=>page.locator('form[data-budget]').first(),templateAmount='75';
   const editBudgetForm=async form=>{if(!(await form.getAttribute('data-editing')))await form.locator('[data-budget-edit]').click();};
   await editBudgetForm(budgetForm());
