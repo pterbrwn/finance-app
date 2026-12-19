@@ -193,6 +193,21 @@ export function reviewFingerprint(transaction) {
   ]);
 }
 
+export const LEGACY_REVIEW_REASON = 'Review needed';
+
+export function needsReviewTransaction(transaction) {
+  if (!transaction) return false;
+  if (transaction.review === true) return true;
+  if (transaction.review === false) return false;
+  return hasLowConfidence(transaction) || (transaction.override || transaction.category) === 'Other';
+}
+
+export function reviewReasonLabel(transaction) {
+  if (transaction?.reviewReason) return transaction.reviewReason;
+  if ((transaction?.override || transaction?.category) === 'Other') return 'Uncategorized';
+  return LEGACY_REVIEW_REASON;
+}
+
 export function reviewReasonFor(transaction, { counterLeg, ambiguous = false } = {}) {
   const category = transaction.override || transaction.category;
   if (category === 'Other') return 'Uncategorized';

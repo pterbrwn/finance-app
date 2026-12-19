@@ -8,7 +8,7 @@ import { cents } from '../shared/money.mjs';
 import { accountRecord, investmentHoldings, providerAccountKey } from '../shared/investments.mjs';
 import { addSafeCents, categoryFor, fromPlaid, hasLowConfidence, totals } from '../shared/reporting.mjs';
 import { applyChanges, applySyncPages } from '../shared/reconciliation.mjs';
-import { applyCategoryRules, matchingCategoryRules, refreshReviewFlags, markTransactionsReviewed, reconcileTransactionAutomation, seedDefaultCategoryRules, categoryRuleScore } from '../shared/rules.mjs';
+import { applyCategoryRules, matchingCategoryRules, refreshReviewFlags, markTransactionsReviewed, reconcileTransactionAutomation, seedDefaultCategoryRules, categoryRuleScore, needsReviewTransaction, reviewReasonLabel } from '../shared/rules.mjs';
 import { eligibleCashAccounts, summarizeGoals } from '../shared/goals.mjs';
 import { amortizeFixedRate, compareAmortization, summarizeProperties } from '../shared/mortgages.mjs';
 import { calculateHomeScenario, SCENARIO_CALCULATION_VERSION, validateScenarioInput } from '../shared/scenarios.mjs';
@@ -163,6 +163,20 @@ function stateForProfile(state,viewProfile){
   const investmentOwnershipIssues=[...mixedInvestmentAccountIds].flatMap(id=>{const account=accounts.find(row=>row.id===id),holdings=(state.holdings||[]).filter(row=>row.accountId===id),owners=new Set([account?.profileId,...holdings.map(row=>row.profileId||account?.profileId)].filter(Boolean));if(!owners.has(viewProfile))return[];const crossOwned=holdings.filter(row=>(row.profileId||account?.profileId)!==account?.profileId),positionValue=crossOwned.every(row=>row.currency==='USD'&&Number.isSafeInteger(row.value))?crossOwned.reduce((total,row)=>addSafeCents(total,row.value,'Cross-profile investment position total'),0):null;return[{accountId:id,accountName:account?.name||'Investment account',accountOwner:account?.profileId||null,accountValue:Number.isSafeInteger(account?.balance)&&account.currency==='USD'?account.balance:null,crossOwnedPositionValue:Number.isSafeInteger(positionValue)?positionValue:null,crossOwnedPositionCount:crossOwned.length}];});
   const selected={...state,...plan,...profilePlans,budgets:scopedLegacyBudgets,annualIncomeRecords:(state.annualIncomeRecords||[]).filter(row=>row.profileId===viewProfile),annualGrossIncomeRecords:(state.annualGrossIncomeRecords||[]).filter(row=>row.profileId===viewProfile),investmentOwnershipIssues,investmentOwnershipIncomplete:investmentOwnershipIssues.length>0,categoryRecords:visibleCategoryRecords,customCategories:visibleLegacyCategories,budgetItemSettings:visibleSettings,budgetCategoryIds:Object.fromEntries(Object.entries(state.budgetCategoryIds||{}).filter(([id])=>visibleCategoryIds.has(id))),items:(state.items||[]).filter(row=>visibleItemIds.has(row.id)),accounts:visibleAccounts,accountOwnershipBatches:(state.accountOwnershipBatches||[]).filter(row=>visibleAccountIds.has(row.accountId)),transactions:visibleTransactions,holdings:(state.holdings||[]).filter(row=>ownerOf(row)===viewProfile),goals:visibleGoals,goalAllocations:visibleAllocations,goalAllocationLedger:(state.goalAllocationLedger||[]).filter(row=>visibleGoalIds.has(row.goalId)),lastGoalAllocationUndo:(state.goalAllocationLedger||[]).slice().reverse().find(row=>visibleGoalIds.has(row.goalId)&&!row.undoneAt)||null,properties:visibleProperties,mortgages:visibleMortgages,balanceSheetSnapshots:(state.balanceSheetSnapshots||[]).filter(snapshot=>snapshot.viewProfile===viewProfile),commitments:visibleCommitments,commitmentMatches:(state.commitmentMatches||[]).filter(row=>visibleCommitmentIds.has(row.commitmentId)&&visibleTransactionIds.has(row.transactionId)),scenarios:(state.scenarios||[]).filter(row=>row.profileId===viewProfile),transactionSplits:(state.transactionSplits||[]).filter(row=>visibleTransactionIds.has(row.transactionId)),transactionSplitHistory:(state.transactionSplitHistory||[]).filter(row=>visibleTransactionIds.has(row.transactionId)),transactionReimbursements:(state.transactionReimbursements||[]).filter(row=>visibleTransactionIds.has(row.transactionId)&&visibleTransactionIds.has(row.reimbursesTransactionId)),categoryEditBatches:(state.categoryEditBatches||[]).filter(row=>(row.changes||[]).length>0&&(row.changes||[]).every(change=>visibleTransactionIds.has(change.id))),statementReconciliations:(state.statementReconciliations||[]).filter(row=>visibleAccountIds.has(row.accountId)),mortgageSnapshots:(state.mortgageSnapshots||[]).filter(row=>visibleMortgageIds.has(row.mortgageId)),budgetChangeHistory:(state.budgetChangeHistory||[]).filter(row=>(row.profileId||'peter')===viewProfile),importBatches:(state.importBatches||[]).filter(row=>{const ids=row.accountIds||[row.accountId];return ids.length>0&&ids.every(id=>visibleAccountIds.has(id));})};
   delete selected.profilePlanState;return selected;
+}
+function buildBalanceSnapshot(state,viewProfile,date,source='manual'){
+  const scoped=stateForProfile(state,viewProfile),summary=summarizeBalanceSheet(scoped.accounts||[],scoped.items||[],summarizeProperties(scoped.properties||[],scoped.mortgages||[],scoped.accounts||[],scoped.items||[]),new Date());
+  return{...makeBalanceSheetSnapshot(summary,date,{source}),viewProfile,...(viewProfile==='combined'?{}:{profileId:viewProfile}),attributionPolicy:'current-profile-ownership-v1'};
+}
+function appendDailyBalanceSnapshots(state,source='sync'){
+  const date=dateInReportingZone(new Date());state.balanceSheetSnapshots||=[];const added=[];
+  for(const viewProfile of ['combined','peter','maddie','joint']){
+    if(state.balanceSheetSnapshots.some(row=>row.date===date&&(row.viewProfile||'combined')===viewProfile))continue;
+    const scoped=stateForProfile(state,viewProfile);
+    if(!(scoped.accounts||[]).some(account=>!account.archivedAt)&&!(scoped.properties||[]).length)continue;
+    const snapshot=buildBalanceSnapshot(state,viewProfile,date,source);state.balanceSheetSnapshots.push(snapshot);added.push(snapshot);
+  }
+  return added;
 }
 function transactionOwner(state,transaction,accountOwnerOverride){
   if(transaction.profileId!==undefined&&transaction.profileId!==null)return transaction.profileId;
@@ -450,7 +464,7 @@ async function runSyncJob(env,jobId){
         await mutate(env,s=>{assertSyncOwner(s,jobId);const liveItem=s.items.find(i=>i.id===item.id);if(liveItem){liveItem.lastAttempt=new Date().toISOString();liveItem.error=failure.message;}s.syncJob.completed+=1;s.syncJob.failures.push(failure);s.syncJob.lastHeartbeatAt=new Date().toISOString();});
       }
     }
-    await mutate(env,s=>{assertSyncOwner(s,jobId);const now=new Date().toISOString();s.syncJob.status=failures.length===0?'succeeded':failures.length===items.length?'failed':'partial';s.syncJob.finishedAt=now;s.syncJob.lastHeartbeatAt=now;if(!failures.length)s.lastSync=now;});
+    await mutate(env,s=>{assertSyncOwner(s,jobId);const now=new Date().toISOString();s.syncJob.status=failures.length===0?'succeeded':failures.length===items.length?'failed':'partial';s.syncJob.finishedAt=now;s.syncJob.lastHeartbeatAt=now;if(!failures.length){s.lastSync=now;appendDailyBalanceSnapshots(s,'sync');}});
   }catch(error){
     await mutate(env,s=>{if(s.syncJob?.id===jobId&&s.syncJob.status==='running'){s.syncJob.status='failed';s.syncJob.finishedAt=new Date().toISOString();s.syncJob.failures.push({bank:'Sync',message:error.status?error.message:'Sync stopped unexpectedly.'});}}).catch(()=>{});
   }finally{if(syncRunners.get(env)?.id===jobId)syncRunners.delete(env);}
@@ -585,6 +599,22 @@ export default {
         const record=await repository.readOperationResult?.(operationId)||(await repository.read()).state.operationResults?.find(row=>row.id===operationId);
         return response(record?{status:'committed',operationId,revision:record.revision??record.response?.revision??null,result:record.response}:{status:'unknown',operationId});
       }
+      if(request.method==='GET'&&path==='/api/review-summary'){
+        const identity=typeof repository.readIdentity==='function'?await repository.readIdentity():(await repository.read()).state;if(!hasHouseholdAccess(identity,user,env))return response({error:'This dashboard belongs to another account.'},403);
+        const viewProfile=requestedViewProfile(url),from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'';if(from&&!validDateOnly(from)||to&&!validDateOnly(to)||from&&to&&from>to)throw apiError('Choose a valid review date range.');
+        if(typeof repository.reviewSummary==='function')return response(await repository.reviewSummary({viewProfile,from,to}));
+        const full=(await repository.read()).state,scoped=stateForProfile(full,viewProfile),counts=new Map();
+        for(const transaction of scoped.transactions||[]){if(!needsReviewTransaction(transaction)||(from&&transaction.date<from)||(to&&transaction.date>to))continue;const reason=reviewReasonLabel(transaction);counts.set(reason,(counts.get(reason)||0)+1);}
+        const byReason=[...counts].map(([reason,count])=>({reason,count})).sort((a,b)=>b.count-a.count||a.reason.localeCompare(b.reason));return response({total:byReason.reduce((sum,row)=>sum+row.count,0),byReason});
+      }
+      if(request.method==='GET'&&path==='/api/balance-history'){
+        const identity=typeof repository.readIdentity==='function'?await repository.readIdentity():(await repository.read()).state;if(!hasHouseholdAccess(identity,user,env))return response({error:'This dashboard belongs to another account.'},403);
+        const viewProfile=requestedViewProfile(url),from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'';if(from&&!validDateOnly(from)||to&&!validDateOnly(to)||from&&to&&from>to)throw apiError('Choose a valid balance history date range.');
+        let snapshots;
+        if(typeof repository.readBalanceHistory==='function')snapshots=await repository.readBalanceHistory({viewProfile,from,to});
+        else{const full=(await repository.read()).state,scoped=stateForProfile(full,viewProfile);snapshots=(scoped.balanceSheetSnapshots||[]).filter(snapshot=>(!from||snapshot.date>=from)&&(!to||snapshot.date<=to)).sort((a,b)=>String(a.date).localeCompare(String(b.date)));}
+        return response({viewProfile,from,to,snapshots});
+      }
       const budgetSummaryResponse=await handleBudgetSummaryRoute({request,path,url,repository,user,env,response,apiError,monthInReportingZone,validMonth,budgetActualsFromRows,budgetActuals,budgetRolloversFromRows,budgetRollovers,categoryCatalog,budgetTemplates,requestedViewProfile,stateForProfile,hasHouseholdAccess});
       if(budgetSummaryResponse)return budgetSummaryResponse;
       if(request.method==='GET'&&path==='/api/household-summary'){
@@ -625,9 +655,9 @@ export default {
         if(path==='/api/health')return response({codeVersion:typeof BUILD_ID==='string'?BUILD_ID:'unversioned',schemaVersion:Number.isInteger(repository.schemaVersion)?repository.schemaVersion:Number.isInteger(state.version)?state.version:null,configurationReady:ready(env),localOnly:!!env.LOCAL_ONLY,lastSync:state.lastSync||null});
         if(path==='/api/state'){const publicData=await publicState(state,env);if(typeof repository.reviewCount==='function')publicData.reviewCount=await repository.reviewCount(viewProfile);return response(publicData);}
         if(path==='/api/transactions'){
-          const query=url.searchParams,page=Number(query.get('page')||1),limit=Math.min(100,Math.max(1,Number(query.get('limit')||50))),search=(query.get('search')||'').slice(0,120),category=query.get('category')||'',accountId=query.get('account')||'',from=query.get('from')||'',to=query.get('to')||'',review=query.get('review')==='true';
+          const query=url.searchParams,page=Number(query.get('page')||1),limit=Math.min(100,Math.max(1,Number(query.get('limit')||50))),search=(query.get('search')||'').slice(0,120),category=query.get('category')||'',accountId=query.get('account')||'',from=query.get('from')||'',to=query.get('to')||'',review=query.get('review')==='true',reason=(query.get('reason')||'').slice(0,120);
           if(!Number.isSafeInteger(page)||page<1||!Number.isSafeInteger(limit)||from&&!validDateOnly(from)||to&&!validDateOnly(to))throw apiError('Choose a valid transaction page and date range.');if(from&&to&&from>to)throw apiError('Start date must be on or before end date.');
-          return response(await repository.queryTransactions({page,limit,search,category,accountId,from,to,review,viewProfile}));
+          return response(await repository.queryTransactions({page,limit,search,category,accountId,from,to,review,reason,viewProfile}));
         }
         if(path==='/api/month-summary'){
           const month=url.searchParams.get('month')||monthInReportingZone();if(!validMonth(month))throw apiError('Choose a valid reporting month.');
@@ -723,9 +753,9 @@ export default {
         return response(mutation.result);
       }
       if(path==='/api/transactions'&&request.method==='GET'){
-        const query=url.searchParams,page=Number(query.get('page')||1),limit=Math.min(100,Math.max(1,Number(query.get('limit')||50))),search=(query.get('search')||'').slice(0,120).toLocaleLowerCase('en-US'),category=query.get('category')||'',accountId=query.get('account')||'',from=query.get('from')||'',to=query.get('to')||'',review=query.get('review')==='true';
+        const query=url.searchParams,page=Number(query.get('page')||1),limit=Math.min(100,Math.max(1,Number(query.get('limit')||50))),search=(query.get('search')||'').slice(0,120).toLocaleLowerCase('en-US'),category=query.get('category')||'',accountId=query.get('account')||'',from=query.get('from')||'',to=query.get('to')||'',review=query.get('review')==='true',reason=(query.get('reason')||'').slice(0,120);
         if(!Number.isSafeInteger(page)||page<1||!Number.isSafeInteger(limit)||from&&!validDateOnly(from)||to&&!validDateOnly(to))throw apiError('Choose a valid transaction page and date range.');if(from&&to&&from>to)throw apiError('Start date must be on or before end date.');
-        const matches=state.transactions.filter(t=>(!search||String(t.merchant||'').toLocaleLowerCase('en-US').includes(search))&&(!category||transactionMatchesCategory(t,category))&&(!accountId||t.accountId===accountId)&&(!from||t.date>=from)&&(!to||t.date<=to)&&(!review||t.review===true||t.review===undefined&&(hasLowConfidence(t)||(t.override||t.category)==='Other'))).sort((a,b)=>b.date.localeCompare(a.date)||a.id.localeCompare(b.id));
+        const matches=state.transactions.filter(t=>(!search||String(t.merchant||'').toLocaleLowerCase('en-US').includes(search))&&(!category||transactionMatchesCategory(t,category))&&(!accountId||t.accountId===accountId)&&(!from||t.date>=from)&&(!to||t.date<=to)&&(!review||needsReviewTransaction(t))&&(!reason||reviewReasonLabel(t)===reason)).sort((a,b)=>b.date.localeCompare(a.date)||a.id.localeCompare(b.id));
         return response({page,limit,total:matches.length,transactions:matches.slice((page-1)*limit,page*limit),revision:state.revision});
       }
       if(path==='/api/annual-income'&&request.method==='POST'){
@@ -747,7 +777,7 @@ export default {
       if(path==='/api/balance-snapshot'&&request.method==='POST'){
         const input=await body(request),date=dateInReportingZone(new Date()),viewProfile=input.viewProfile||'combined';if(!['combined','peter','maddie','joint'].includes(viewProfile))throw apiError('Choose Combined Budget, Peter, Maddie, or Joint for this snapshot.');if(!Number.isSafeInteger(input.revision))throw apiError('Refresh this dashboard before recording a balance snapshot.',409);
         const existing=(state.balanceSheetSnapshots||[]).find(snapshot=>snapshot.date===date&&(snapshot.viewProfile||'combined')===viewProfile);if(existing)return response({ok:true,existing:true,snapshot:existing,revision:state.revision||0});
-        const scoped=stateForProfile(state,viewProfile),summary=summarizeBalanceSheet(scoped.accounts,scoped.items,summarizeProperties(scoped.properties||[],scoped.mortgages||[],scoped.accounts,scoped.items||[]),new Date()),snapshot={...makeBalanceSheetSnapshot(summary,date),viewProfile,...(viewProfile==='combined'?{}:{profileId:viewProfile}),attributionPolicy:'current-profile-ownership-v1'};
+        const snapshot=buildBalanceSnapshot(state,viewProfile,date,'manual');
         const saved=await mutateOwner(env,s=>{checkRevision(s,input);s.balanceSheetSnapshots||=[];if(!s.balanceSheetSnapshots.some(row=>row.date===date&&(row.viewProfile||'combined')===viewProfile))s.balanceSheetSnapshots.push(snapshot);});return response({ok:true,existing:false,snapshot,revision:saved.revision});
       }
       if(path==='/api/scenario-calculate'&&request.method==='POST'){

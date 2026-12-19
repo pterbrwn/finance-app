@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import worker from '../dist/server/index.js';
-import { calculateBudgetPlan, mapBudgetRolloversByName, resolveBudget, resolveIncomePlan, validMonth } from '../dist/shared/budgets.mjs';
+import { budgetHealth, calculateBudgetPlan, mapBudgetRolloversByName, resolveBudget, resolveIncomePlan, validMonth } from '../dist/shared/budgets.mjs';
 import { createSqliteRepositoryAt } from '../server/sqlite-repository.mjs';
 
 const month='2026-10';
@@ -24,6 +24,7 @@ assert.deepEqual(projection.rows.map(row=>row.runningBalance),[320000,260000,230
 assert.equal(projection.plannedExpenses,310000);assert.equal(projection.actualSpending,260000);
 assert.equal(projection.plannedNet,190000);assert.equal(projection.actualNet,-10000);
 assert.equal(projection.rows[1].remaining,-5000,'overspent bucket remains visible as a negative value');
+assert.equal(budgetHealth(projection.rows[2]).key,'on-track');assert.equal(budgetHealth(projection.rows[0]).key,'tight','fully used planned categories are labeled near plan');assert.equal(budgetHealth(projection.rows[1]).key,'over');assert.equal(budgetHealth({categoryId:'unplanned',plan:{amount:null},remaining:null}).key,'unplanned');assert.equal(budgetHealth({categoryId:'savings',itemType:'allocation',remaining:0}).key,'allocation');
 const carried=calculateBudgetPlan({month,incomePlan:{amount:500000},buckets:[{categoryId:'fund',plan:{amount:50000},rollover:10000,actual:40000}]});
 assert.equal(carried.rows[0].available,60000,'opening carryover is added to this month’s planned amount');
 assert.equal(carried.rows[0].remaining,20000,'bucket remaining uses available funds after actual spending');

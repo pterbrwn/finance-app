@@ -82,6 +82,15 @@ const cents = (value, label) => {
   }
   return value ?? null;
 };
+export function budgetHealth(row) {
+  if (!row || row.itemType === 'allocation') return { key: 'allocation', label: 'Plan only', remaining: row?.remaining ?? null };
+  if (row.plan?.amount === null || row.plan?.amount === undefined) return { key: 'unplanned', label: 'Not planned', remaining: null };
+  if (row.remaining === null || row.remaining === undefined) return { key: 'unknown', label: 'Unavailable', remaining: null };
+  if (row.remaining < 0) return { key: 'over', label: 'Over plan', remaining: row.remaining };
+  if (row.plan.amount > 0 && (row.actual || 0) >= row.plan.amount * 0.9) return { key: 'tight', label: 'Near plan', remaining: row.remaining };
+  return { key: 'on-track', label: 'On track', remaining: row.remaining };
+}
+
 const arithmetic = (left, right, label, sign = 1) => {
   const result = left + sign * right;
   if (!Number.isSafeInteger(result)) {

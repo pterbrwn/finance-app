@@ -1,6 +1,7 @@
 import { isAllocationTransaction, transactionMatchesCategory } from '../shared/categories.mjs';
 import { addSafeCents } from '../shared/reporting.mjs';
 import { applyTransactionSplitsToRows } from '../shared/transaction-splits.mjs';
+import { needsReviewTransaction, reviewReasonLabel } from '../shared/rules.mjs';
 
 export const STATE_KEY = 'finance/owner-v1.json';
 
@@ -83,9 +84,9 @@ export function createStateRepository(store) {
     throw Object.assign(new Error('Another update is in progress. Please try again.'),{status:409});
   }
 
-  async function queryTransactions({ page=1,limit=50,search='',category='',accountId='',from='',to='',review=false }={}) {
+  async function queryTransactions({ page=1,limit=50,search='',category='',accountId='',from='',to='',review=false,reason='' }={}) {
     const { state } = await read();
-    const matches=(state.transactions||[]).filter(row=>(!search||String(row.merchant||'').toLocaleLowerCase('en-US').includes(search.toLocaleLowerCase('en-US')))&&(!category||transactionMatchesCategory(row,category))&&(!accountId||row.accountId===accountId)&&(!from||row.date>=from)&&(!to||row.date<=to)&&(!review||row.review===true||row.review===undefined&&(row.confidence!==undefined&&row.confidence<.5||(row.override||row.category)==='Other'))).sort((a,b)=>b.date.localeCompare(a.date)||a.id.localeCompare(b.id));
+    const matches=(state.transactions||[]).filter(row=>(!search||String(row.merchant||'').toLocaleLowerCase('en-US').includes(search.toLocaleLowerCase('en-US')))&&(!category||transactionMatchesCategory(row,category))&&(!accountId||row.accountId===accountId)&&(!from||row.date>=from)&&(!to||row.date<=to)&&(!review||needsReviewTransaction(row))&&(!reason||reviewReasonLabel(row)===reason)).sort((a,b)=>b.date.localeCompare(a.date)||a.id.localeCompare(b.id));
     return {page,limit,total:matches.length,transactions:matches.slice((page-1)*limit,page*limit),revision:state.revision||0};
   }
 
@@ -102,7 +103,11 @@ export function createStateRepository(store) {
     return {month,previousMonth,revision:Number.isSafeInteger(state.revision)?state.revision:0,current:summarize(month),previous:summarize(previousMonth),recent:currentRows.slice(0,6),transactionCount:currentRows.length};
   }
 
-  return Object.freeze({ read, mutate, mutateWithOperation, readOperationResult, readBudgetHistory, readDashboard, readIdentity, readSyncJob, queryTransactions, queryMonthSummary, readScenarios: async () => (await read()).state.scenarios || [] });
+  async function readBalanceHistory({viewProfile='combined',from='',to=''}={}) {
+    const { state } = await read();
+    return (state.balanceSheetSnapshots||[]).filter(snapshot=>(snapshot.viewProfile||'combined')===viewProfile&&(!from||snapshot.date>=from)&&(!to||snapshot.date<=to)).sort((a,b)=>String(a.date).localeCompare(String(b.date)));
+  }
+  return Object.freeze({ read, mutate, mutateWithOperation, readOperationResult, readBudgetHistory, readDashboard, readIdentity, readSyncJob, queryTransactions, queryMonthSummary, readBalanceHistory, readScenarios: async () => (await read()).state.scenarios || [] });
 }
 
 const repositories = new WeakMap();

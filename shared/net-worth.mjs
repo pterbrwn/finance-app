@@ -20,7 +20,7 @@ export function summarizeBalanceSheet(accounts=[],items=[],propertySummary={prop
     const item=account.itemId?itemById.get(account.itemId):null,observedAt=account.manual?account.balanceAsOf:account.balanceAsOf||item?.lastSuccess||item?.lastSync||null,stale=!isFreshObservation(observedAt,now,1);
     if(stale)coverage.staleAccounts++;
     const amount=kind==='debts'?Math.abs(account.balance):account.balance;totals[kind]=addSafeCents(totals[kind],amount,'Balance sheet account total');coverage.includedAccounts++;
-    includedAccounts.push({id:account.id,name:account.name,kind,amount,currency:'USD',source:account.manual?'Manual':'Connected',observedAt,stale});
+    includedAccounts.push({id:account.id,name:account.name,kind,type:account.type||null,subtype:account.subtype||null,profileId:account.profileId??null,amount,currency:'USD',source:account.manual?'Manual':'Connected',observedAt,stale});
   }
   const propertyRows=properties.map(property=>{
     if(!Number.isSafeInteger(property.ownerValue)){coverage.missingPropertyValuations++;}else totals.property=addSafeCents(totals.property,property.ownerValue,'Balance sheet property total');
@@ -35,6 +35,7 @@ export function summarizeBalanceSheet(accounts=[],items=[],propertySummary={prop
   return{asOf:now.toISOString(),totals:{...totals,assets,liabilities:totals.debts,netWorth},includedAccounts,excludedAccounts,properties:propertyRows,coverage,incomplete,netWorthLabel:incomplete?'Known net worth · partial coverage':'Net worth (from the accounts you have entered)'};
 }
 
-export function makeBalanceSheetSnapshot(summary,date){
-  return{id:crypto.randomUUID(),date,recordedAt:new Date().toISOString(),totals:{...summary.totals},coverage:{...summary.coverage},incomplete:summary.incomplete};
+export function makeBalanceSheetSnapshot(summary,date,{source='manual'}={}){
+  const accounts=(summary.includedAccounts||[]).map(row=>({id:row.id,name:row.name,kind:row.kind,type:row.type||null,subtype:row.subtype||null,amount:row.amount,currency:row.currency||'USD',source:row.source,observedAt:row.observedAt||null,stale:!!row.stale}));
+  return{id:crypto.randomUUID(),date,recordedAt:new Date().toISOString(),source,totals:{...summary.totals},coverage:{...summary.coverage},incomplete:summary.incomplete,accounts};
 }

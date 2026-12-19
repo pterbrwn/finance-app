@@ -7,7 +7,7 @@ import { budgetRecordProjections, budgetRecordProjectionsForProfile, budgetRecor
 import { applyTransactionSplitsToRows } from '../shared/transaction-splits.mjs';
 import { addSafeCents } from '../shared/reporting.mjs';
 
-const MIGRATION_VERSION = 9;
+const MIGRATION_VERSION = 10;
 const TABLES = ['items', 'accounts', 'transactions', 'holdings'];
 const MIGRATIONS = [
   { version: 1, file: '001-initial.sql' },
@@ -18,7 +18,8 @@ const MIGRATIONS = [
   { version: 6, file: '006-budget-records.sql' },
   { version: 7, file: '007-budget-history.sql' },
   { version: 8, file: '008-household-profiles.sql' },
-  { version: 9, file: '009-profile-custom-categories.sql' }
+  { version: 9, file: '009-profile-custom-categories.sql' },
+  { version: 10, file: '010-balance-history.sql' }
 ];
 const CORE_TABLES = ['schema_migrations','state_meta','items','accounts','transactions','holdings','custom_categories','budgets','import_batches','household_profiles','household_plan_state'];
 const json = value => JSON.stringify(value);
@@ -72,7 +73,7 @@ export async function openLedgerDatabase(path) {
       throw new Error('Database contains tables without migration history; no changes were made.');
     }
     if(currentVersion>0){
-      const expectedTables=new Set([...CORE_TABLES.filter(name=>!['household_profiles','household_plan_state'].includes(name)||currentVersion>=8),...(currentVersion>=2?['budget_templates','monthly_budgets']:[]),...(currentVersion>=5?['operation_results']:[]),...(currentVersion>=6?['budget_records']:[]),...(currentVersion>=7?['budget_change_history']:[])]);
+      const expectedTables=new Set([...CORE_TABLES.filter(name=>!['household_profiles','household_plan_state'].includes(name)||currentVersion>=8),...(currentVersion>=2?['budget_templates','monthly_budgets']:[]),...(currentVersion>=5?['operation_results']:[]),...(currentVersion>=6?['budget_records']:[]),...(currentVersion>=7?['budget_change_history']:[]),...(currentVersion>=10?['balance_history']:[])]);
       if([...expectedTables].some(name=>!tableNames.has(name))||[...tableNames].some(name=>!expectedTables.has(name)))throw new Error('Database tables do not match the recorded migration history; no changes were made.');
     }
     await chmod(filename, 0o600);
@@ -115,6 +116,14 @@ export async function openLedgerDatabase(path) {
         db.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(entry.version, new Date().toISOString());
       });
       apply();
+    }
+    if(MIGRATION_VERSION>=10){
+      const row=db.prepare('SELECT payload_json FROM state_meta WHERE singleton=1').get(),metaState=row?JSON.parse(row.payload_json):{},legacySnapshots=Array.isArray(metaState.balanceSheetSnapshots)?metaState.balanceSheetSnapshots:[];
+      if(legacySnapshots.length){
+        const insert=db.prepare(`INSERT INTO balance_history(id,snapshot_date,view_profile,recorded_at,source,payload_json) VALUES(?,?,?,?,?,?)
+          ON CONFLICT(snapshot_date,view_profile) DO NOTHING`);
+        db.transaction(()=>{for(const snapshot of legacySnapshots){if(!snapshot||typeof snapshot.date!=='string'||!snapshot.date)continue;const viewProfile=snapshot.viewProfile||'combined';insert.run(snapshot.id||`legacy-${snapshot.date}-${viewProfile}`,snapshot.date,viewProfile,snapshot.recordedAt||new Date().toISOString(),snapshot.source||'manual',JSON.stringify(snapshot));}})();
+      }
     }
     if(currentVersion>=8){
       const row=db.prepare('SELECT payload_json FROM state_meta WHERE singleton=1').get(),state=row?JSON.parse(row.payload_json):{};
@@ -207,6 +216,8 @@ export function createSqliteRepository(db) {
     addImport: db.prepare('INSERT INTO import_batches(source_checksum,schema_version,imported_at,record_counts_json) VALUES(?,?,?,?)')
     ,operationById: db.prepare('SELECT operation_id AS id,scope,payload_digest AS payloadDigest,response_json AS responseJson,revision,created_at AS createdAt FROM operation_results WHERE operation_id=?')
     ,putOperation: db.prepare('INSERT INTO operation_results(operation_id,scope,payload_digest,response_json,revision,created_at) VALUES(?,?,?,?,?,?)')
+    ,putBalanceHistory: db.prepare(`INSERT INTO balance_history(id,snapshot_date,view_profile,recorded_at,source,payload_json) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(snapshot_date,view_profile) DO UPDATE SET id=excluded.id,recorded_at=excluded.recorded_at,source=excluded.source,payload_json=excluded.payload_json`)
   };
   const customCategoryNames=state=>[...new Set([...(state.customCategories||[]),...(state.categoryRecords||[]).filter(category=>!category.system).map(category=>category.name)])];
   function recordsFromLegacyState(state){
@@ -223,6 +234,7 @@ export function createSqliteRepository(db) {
     for(const row of records)statements.putBudgetRecord.run(row.categoryId,row.effectiveMonth,row.scope,row.profileId,row.monthlyCents,row.sourceCents,row.frequency,row.dueMonth);
   }
   function persistBudgetHistory(state){for(const row of state._pendingBudgetHistory||[]){if(!row||typeof row.id!=='string'||!['budget','income','outlook'].includes(row.recordType)||!Number.isSafeInteger(row.revision)||typeof row.createdAt!=='string')throw new Error('Invalid budget audit entry.');statements.putBudgetHistory.run(row.id,row.recordType,row.categoryId,row.month,row.scope,row.action,json(row.before),json(row.after),row.revision,row.operationId,row.createdAt,row.profileId||'peter');}}
+  function persistBalanceHistory(state){for(const snapshot of state.balanceSheetSnapshots||[]){if(!snapshot||typeof snapshot.date!=='string'||!snapshot.date)continue;const viewProfile=snapshot.viewProfile||'combined',source=snapshot.source||'manual',id=snapshot.id||`legacy-${snapshot.date}-${viewProfile}`;statements.putBalanceHistory.run(id,snapshot.date,viewProfile,snapshot.recordedAt||new Date().toISOString(),source,json(snapshot));}}
   function budgetHistoryQuery({id,month,categoryId,profileId,limit=100}={}){const clauses=[],values=[];if(id){clauses.push('history_id=?');values.push(id);}if(month){clauses.push('month=?');values.push(month);}if(categoryId){clauses.push('category_id=?');values.push(categoryId);}if(profileId){clauses.push('profile_id=?');values.push(profileId);}const where=clauses.length?'WHERE '+clauses.join(' AND '):'';return db.prepare(`SELECT history_id AS id,record_type AS recordType,category_id AS categoryId,month,scope,profile_id AS profileId,action,before_json AS beforeJson,after_json AS afterJson,revision,operation_id AS operationId,created_at AS createdAt FROM budget_change_history ${where} ORDER BY created_at DESC,history_id DESC LIMIT ?`).all(...values,Math.min(500,Math.max(1,Number.isSafeInteger(limit)?limit:100))).map(row=>({...row,before:parse(row.beforeJson),after:parse(row.afterJson)}));}
   function attachCanonicalBudgetRecords(state){
     const records=db.prepare('SELECT category_id AS categoryId,effective_month AS effectiveMonth,scope,profile_id AS profileId,monthly_cents AS monthlyCents,source_cents AS sourceCents,frequency,due_month AS dueMonth FROM budget_records ORDER BY profile_id,effective_month,category_id,scope').all().map(normalizeBudgetRecord);
@@ -307,14 +319,25 @@ export function createSqliteRepository(db) {
     values.push(profileId);
     return "coalesce(json_extract(transactions.payload_json,'$.profileId'),(SELECT json_extract(accounts.payload_json,'$.profileId') FROM accounts WHERE accounts.id=transactions.account_id))=?";
   }
-  function queryTransactionPage({page=1,limit=50,search='',category='',accountId='',from='',to='',review=false,viewProfile='combined'}={}) {
+  const reviewReasonSql=`coalesce(nullif(json_extract(payload_json,'$.reviewReason'),''),CASE WHEN coalesce(nullif(json_extract(payload_json,'$.override'),''),json_extract(payload_json,'$.category'))='Other' THEN 'Uncategorized' ELSE 'Review needed' END)`;
+  const reviewFlagSql="(json_extract(payload_json,'$.review')=1 OR (json_type(payload_json,'$.review') IS NULL AND ((json_type(payload_json,'$.confidence') IS NOT NULL AND CAST(json_extract(payload_json,'$.confidence') AS REAL)<0.5) OR coalesce(json_extract(payload_json,'$.override'),json_extract(payload_json,'$.category'))='Other')))";
+  function reviewSummary({viewProfile='combined',from='',to=''}={}){
+    const clauses=[reviewFlagSql],values=[];
+    if(from){clauses.push("json_extract(payload_json,'$.date')>=?");values.push(from);}
+    if(to){clauses.push("json_extract(payload_json,'$.date')<=?");values.push(to);}
+    const owner=profileClause(viewProfile,values);if(owner)clauses.push(owner);
+    const rows=db.prepare(`SELECT ${reviewReasonSql} AS reason,COUNT(*) AS count FROM transactions WHERE ${clauses.join(' AND ')} GROUP BY reason ORDER BY count DESC,reason`).all(...values);
+    return{total:rows.reduce((sum,row)=>sum+row.count,0),byReason:rows.map(row=>({reason:row.reason,count:row.count}))};
+  }
+  function queryTransactionPage({page=1,limit=50,search='',category='',accountId='',from='',to='',review=false,reason='',viewProfile='combined'}={}) {
     const clauses=[],values=[];
     if(search){clauses.push("instr(ledger_casefold(json_extract(transactions.payload_json,'$.merchant')) ,?)>0");values.push(search.toLocaleLowerCase('en-US'));}
     if(category){const effectiveName="coalesce(nullif(json_extract(payload_json,'$.override'),''),json_extract(payload_json,'$.category'))",effectiveId="CASE WHEN nullif(json_extract(payload_json,'$.override'),'') IS NOT NULL THEN json_extract(payload_json,'$.overrideCategoryId') ELSE json_extract(payload_json,'$.categoryId') END";clauses.push(`(${effectiveName}=? OR ${effectiveId}=?)`);values.push(category,category);}
     if(accountId){clauses.push('transactions.account_id=?');values.push(accountId);}
     if(from){clauses.push("json_extract(payload_json,'$.date')>=?");values.push(from);}
     if(to){clauses.push("json_extract(payload_json,'$.date')<=?");values.push(to);}
-    if(review)clauses.push("(json_extract(payload_json,'$.review')=1 OR (json_type(payload_json,'$.review') IS NULL AND ((json_type(payload_json,'$.confidence') IS NOT NULL AND CAST(json_extract(payload_json,'$.confidence') AS REAL)<0.5) OR coalesce(json_extract(payload_json,'$.override'),json_extract(payload_json,'$.category'))='Other')))");
+    if(review)clauses.push(reviewFlagSql);
+    if(reason)clauses.push(`${reviewReasonSql}=?`),values.push(reason);
     const owner=profileClause(viewProfile,values);if(owner)clauses.push(owner);
     const where=clauses.length?`WHERE ${clauses.join(' AND ')}`:'';
     const total=db.prepare(`SELECT COUNT(*) AS count FROM transactions ${where}`).get(...values).count;
@@ -420,6 +443,7 @@ export function createSqliteRepository(db) {
     statements.putMeta.run(json(meta));
     if(_pendingOperation)statements.putOperation.run(_pendingOperation.id,_pendingOperation.scope,_pendingOperation.payloadDigest,json(_pendingOperation.response),_pendingOperation.revision,_pendingOperation.createdAt);
     persistBudgetHistory(state);
+    persistBalanceHistory(state);
     persistCanonicalBudgetRecords(state);
     persistProfilePlanState(state);
     for (const row of items) statements.putItem.run(row.id, json(row));
@@ -438,6 +462,7 @@ export function createSqliteRepository(db) {
     statements.putMeta.run(json(meta));
     if(_pendingOperation)statements.putOperation.run(_pendingOperation.id,_pendingOperation.scope,_pendingOperation.payloadDigest,json(_pendingOperation.response),_pendingOperation.revision,_pendingOperation.createdAt);
     persistBudgetHistory(state);
+    persistBalanceHistory(state);
     persistCanonicalBudgetRecords(state);
     persistProfilePlanState(state);
     persistCustomCategories(state);
@@ -455,6 +480,7 @@ export function createSqliteRepository(db) {
     statements.putMeta.run(json(meta));
     if(_pendingOperation)statements.putOperation.run(_pendingOperation.id,_pendingOperation.scope,_pendingOperation.payloadDigest,json(_pendingOperation.response),_pendingOperation.revision,_pendingOperation.createdAt);
     persistBudgetHistory(state);
+    persistBalanceHistory(state);
     for (const account of accounts) statements.upsertAccount.run(account.id, account.itemId ?? null, json(account));
   });
   const importLegacy = db.transaction((state, checksum) => {
@@ -487,6 +513,7 @@ export function createSqliteRepository(db) {
     if(_pendingOperation)statements.putOperation.run(_pendingOperation.id,_pendingOperation.scope,_pendingOperation.payloadDigest,json(_pendingOperation.response),_pendingOperation.revision,_pendingOperation.createdAt);
     persistCustomCategories(state);
     persistBudgetHistory(state);
+    persistBalanceHistory(state);
   });
   return Object.freeze({
     schemaVersion: MIGRATION_VERSION,
@@ -498,6 +525,13 @@ export function createSqliteRepository(db) {
     async readSyncJob() { return syncJobState(); },
     async queryTransactions(query) { return queryTransactionPage(query); },
     async reviewCount(viewProfile = 'combined') { return queryTransactionPage({ review: true, limit: 1, viewProfile }).total; },
+    async reviewSummary(query) { return reviewSummary(query); },
+    async readBalanceHistory({viewProfile='combined',from='',to=''}={}) {
+      const clauses=['view_profile=?'],values=[viewProfile];
+      if(from){clauses.push('snapshot_date>=?');values.push(from);}
+      if(to){clauses.push('snapshot_date<=?');values.push(to);}
+      return db.prepare(`SELECT payload_json FROM balance_history WHERE ${clauses.join(' AND ')} ORDER BY snapshot_date ASC LIMIT 5000`).all(...values).map(row=>parse(row.payload_json));
+    },
     async queryCategoryTransactionIds(categoryId,categoryName) { return queryCategoryTransactionIds(categoryId,categoryName); },
     async readBudgetAnalytics(month,viewProfile) { return queryBudgetAnalytics(month,viewProfile); },
     async queryMonthSummary(month,viewProfile) { return monthSummary(month,viewProfile); },
