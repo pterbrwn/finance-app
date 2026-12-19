@@ -28,7 +28,7 @@ try {
   const sourceBackup = join(backupDir, initialBackup),bundlePath=join(backupDir,initialBackup.replace(/\.sqlite$/,'.recovery'));
   const verifiedBundle=await verifyRecoveryBundle(bundlePath),manifestText=await readFile(join(bundlePath,'manifest.json'),'utf8'),statusText=await readFile(join(backupDir,'backup-status.json'),'utf8');
   assert.deepEqual(verifiedBundle.checks,{bundleChecksums:'verified',databaseIntegrity:'passed',tokens:'decrypted',restoreRehearsal:'not-performed'},'verification labels checksum, database, token, and rehearsal evidence separately');
-  assert.deepEqual(JSON.parse(statusText).verification,verifiedBundle.checks,'backup status records the actual verification steps');
+  const recordedStatus=JSON.parse(statusText);assert.deepEqual(recordedStatus.verification,{...verifiedBundle.checks,restoreRehearsal:'passed'},'backup status records the actual verification steps including a completed restore rehearsal');
   assert.equal(verifiedBundle.manifest.version,1);assert.ok(Number.isInteger(verifiedBundle.manifest.database.schemaVersion));assert.equal(verifiedBundle.manifest.database.file,'ledger.sqlite');
   assert.equal(verifiedBundle.configuration.tokenEncryptionKey,testKey.toString('base64'),'the recovery bundle pairs the database with its exact private key configuration');
   assert.equal((await stat(bundlePath)).mode&0o777,0o700);for(const name of ['ledger.sqlite','config.json','manifest.json'])assert.equal((await stat(join(bundlePath,name))).mode&0o777,0o600);

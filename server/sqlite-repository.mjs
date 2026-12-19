@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { budgetRecordProjections, budgetRecordProjectionsForProfile, budgetRecordsFromProjections, normalizeBudgetRecord } from '../shared/budget-records.mjs';
 import { applyTransactionSplitsToRows } from '../shared/transaction-splits.mjs';
 import { addSafeCents, hasLowConfidence } from '../shared/reporting.mjs';
-import { buildReviewSuggestions } from '../shared/rules.mjs';
+import { isExplicitCategoryChoice, reviewSuggestionKey, summarizeReviewSuggestions } from '../shared/rules.mjs';
 
 const MIGRATION_VERSION = 10;
 const TABLES = ['items', 'accounts', 'transactions', 'holdings'];
@@ -84,6 +84,8 @@ export async function openLedgerDatabase(path) {
     db.pragma('synchronous = FULL');
     db.function('ledger_casefold',{deterministic:true},value=>String(value??'').toLocaleLowerCase('en-US'));
     db.function('ledger_low_confidence',{deterministic:true},value=>{try{return hasLowConfidence(JSON.parse(value))?1:0;}catch{return 0;}});
+    db.function('ledger_explicit_choice',{deterministic:true},value=>{try{return isExplicitCategoryChoice(JSON.parse(value))?1:0;}catch{return 0;}});
+    db.function('ledger_suggestion_key',{deterministic:true},value=>reviewSuggestionKey(value));
     if(existed&&currentVersion<MIGRATION_VERSION){
       const backupDirectory=join(dirname(filename),'backups');
       await mkdir(backupDirectory,{recursive:true,mode:0o700});await chmod(backupDirectory,0o700);
@@ -352,6 +354,29 @@ export function createSqliteRepository(db) {
     const revision=db.prepare("SELECT coalesce(json_extract(payload_json,'$.revision'),0) AS revision FROM state_meta WHERE singleton=1").get()?.revision||0;
     return {page,limit,total,transactions,revision};
   }
+  function reviewGroupsQuery({viewProfile='combined',from='',to='',reason='',month='',limit=100}={}){
+    const safeLimit=Math.min(100,Math.max(1,Number.isSafeInteger(limit)?limit:100)),clauses=[reviewFlagSql],values=[];
+    if(from){clauses.push("json_extract(payload_json,'$.date')>=?");values.push(from);}
+    if(to){clauses.push("json_extract(payload_json,'$.date')<=?");values.push(to);}
+    if(reason){clauses.push(`${reviewReasonSql}=?`);values.push(reason);}
+    const owner=profileClause(viewProfile,values);if(owner)clauses.push(owner);
+    const where=clauses.join(' AND '),monthParam=month||null;
+    const totals=db.prepare(`SELECT COUNT(*) AS total,SUM(CASE WHEN substr(json_extract(payload_json,'$.date'),1,7)=coalesce(?,'') THEN 1 ELSE 0 END) AS currentMonth FROM transactions WHERE ${where}`).get(monthParam,...values);
+    const merchantExpr="coalesce(nullif(trim(json_extract(payload_json,'$.merchant')),''),'Unnamed transaction')";
+    const rows=db.prepare(`SELECT ledger_suggestion_key(${merchantExpr}) AS merchantKey,MIN(${merchantExpr}) AS merchant,${reviewReasonSql} AS reason,COUNT(*) AS count,SUM(CASE WHEN substr(json_extract(payload_json,'$.date'),1,7)=coalesce(?,'') THEN 1 ELSE 0 END) AS currentMonth FROM transactions WHERE ${where} GROUP BY merchantKey,reason ORDER BY count DESC,merchantKey ASC,reason ASC LIMIT ?`).all(monthParam,...values,safeLimit).map(row=>({...row,currentMonth:month?row.currentMonth:0,earlier:row.count-(month?row.currentMonth:0)}));
+    const total=totals?.total||0,currentMonth=month?totals?.currentMonth||0:0;
+    return{total,currentMonth,earlier:total-currentMonth,groups:rows};
+  }
+  function reviewSuggestionsQuery({viewProfile='combined',limit=500}={}){
+    const safeLimit=Math.min(500,Math.max(1,Number.isSafeInteger(limit)?limit:500)),values=[],owner=profileClause(viewProfile,values);
+    const ownerExpr="coalesce(json_extract(transactions.payload_json,'$.profileId'),(SELECT json_extract(accounts.payload_json,'$.profileId') FROM accounts WHERE accounts.id=transactions.account_id),'unassigned')";
+    const effectiveName="coalesce(nullif(json_extract(payload_json,'$.override'),''),json_extract(payload_json,'$.category'))";
+    const effectiveId="CASE WHEN nullif(json_extract(payload_json,'$.override'),'') IS NOT NULL THEN coalesce(json_extract(payload_json,'$.overrideCategoryId'),'') ELSE coalesce(json_extract(payload_json,'$.categoryId'),'') END";
+    const clauses=["ledger_explicit_choice(payload_json)=1",`${effectiveName} NOT IN ('','Other')`,"json_extract(payload_json,'$.merchant') IS NOT NULL"];
+    if(owner)clauses.push(owner);
+    const rows=db.prepare(`SELECT ledger_suggestion_key(json_extract(transactions.payload_json,'$.merchant')) AS merchant,${effectiveName} AS name,${effectiveId} AS id,${ownerExpr} AS owner,COUNT(*) AS count,MAX(json_extract(transactions.payload_json,'$.date')) AS latest FROM transactions WHERE ${clauses.join(' AND ')} GROUP BY merchant,name,id,owner ORDER BY count DESC,latest DESC,merchant ASC LIMIT ?`).all(...values,safeLimit*8);
+    return summarizeReviewSuggestions(rows,{limit:safeLimit});
+  }
   function queryCategoryTransactionIds(categoryId,categoryName){
     return db.prepare(`SELECT id FROM transactions WHERE json_extract(payload_json,'$.category')=?
       OR json_extract(payload_json,'$.overrideCategoryId')=?
@@ -533,13 +558,10 @@ export function createSqliteRepository(db) {
     async queryTransactions(query) { return queryTransactionPage(query); },
     async reviewCount(viewProfile = 'combined') { return queryTransactionPage({ review: true, limit: 1, viewProfile }).total; },
     async reviewSummary(query) { return reviewSummary(query); },
-    async reviewSuggestions({viewProfile='combined',limit=500}={}) {
-      const values=[],owner=profileClause(viewProfile,values);
-      const rows=db.prepare(`SELECT payload_json FROM transactions ${owner?`WHERE ${owner}`:''}`).all(...values).map(row=>parse(row.payload_json));
-      return buildReviewSuggestions(rows,{limit});
-    },
+    async reviewSuggestions(query={}) { return reviewSuggestionsQuery(query); },
+    async reviewGroups(query={}) { return reviewGroupsQuery(query); },
     async readBalanceHistory({viewProfile='combined',from='',to='',limit=5000}={}) {
-      const clauses=['view_profile=?'],values=[viewProfile],safeLimit=Math.min(5000,Math.max(1,Number.isSafeInteger(limit)?limit:5000));
+      const clauses=['view_profile=?'],values=[viewProfile],safeLimit=Math.min(5001,Math.max(1,Number.isSafeInteger(limit)?limit:5000));
       if(from){clauses.push('snapshot_date>=?');values.push(from);}
       if(to){clauses.push('snapshot_date<=?');values.push(to);}
       return db.prepare(`SELECT payload_json FROM balance_history WHERE ${clauses.join(' AND ')} ORDER BY snapshot_date DESC,id DESC LIMIT ?`).all(...values,safeLimit).reverse().map(row=>parse(row.payload_json));

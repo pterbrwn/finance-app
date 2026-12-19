@@ -212,28 +212,108 @@ export function reviewSuggestionKey(merchant) {
   return String(merchant ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');
 }
 
-export function buildReviewSuggestions(transactions = [], { limit = 500 } = {}) {
-  const stats = new Map();
+// Suggestions learn only from explicit user decisions: a manual/bulk category
+// change or an accepted review. Provider categories and automatic rules are
+// deliberately excluded so the inbox cannot reinforce an unverified guess.
+export function isExplicitCategoryChoice(transaction) {
+  if (!transaction || transaction.ruleId) return false;
+  if (Number.isSafeInteger(transaction.categoryEditVersion) && transaction.categoryEditVersion > 0) return true;
+  return typeof transaction.reviewedAt === 'string' && typeof transaction.reviewFingerprint === 'string' && transaction.reviewFingerprint === reviewFingerprint(transaction);
+}
+
+export function summarizeReviewSuggestions(rows = [], { limit = 500 } = {}) {
+  const safeLimit = Math.min(500, Math.max(1, Number.isSafeInteger(limit) ? limit : 500));
+  const byOwnerStats = new Map();
+  for (const row of rows) {
+    const merchant = reviewSuggestionKey(row?.merchant);
+    if (!merchant || !row.name || row.name === 'Other') continue;
+    const owner = row.owner || 'unassigned';
+    const ownerStats = byOwnerStats.get(owner) || new Map();
+    let entry = ownerStats.get(merchant);
+    if (!entry) { entry = new Map(); ownerStats.set(merchant, entry); }
+    const categoryId = typeof row.id === 'string' ? row.id : '';
+    const identity = categoryId || row.name;
+    const current = entry.get(identity) || { name: row.name, id: categoryId, count: 0, latest: '' };
+    current.count += Math.max(0, Number.isInteger(row.count) ? row.count : 0);
+    const latest = typeof row.latest === 'string' ? row.latest : '';
+    if (latest > current.latest) current.latest = latest;
+    entry.set(identity, current);
+    byOwnerStats.set(owner, ownerStats);
+  }
+  const rank = stats => [...stats].map(([merchant, entry]) => {
+    const best = [...entry.values()].sort((a, b) => b.count - a.count || b.latest.localeCompare(a.latest) || a.id.localeCompare(b.id) || a.name.localeCompare(b.name))[0];
+    return {
+      merchant,
+      value: {
+        name: best.name,
+        id: best.id,
+        count: best.count,
+        latest: best.latest || null,
+        evidence: 'Based on ' + best.count + ' earlier explicit category choice' + (best.count === 1 ? '' : 's') + ' for this merchant.'
+      }
+    };
+  }).sort((a, b) => b.value.count - a.value.count || String(b.value.latest || '').localeCompare(String(a.value.latest || '')) || a.merchant.localeCompare(b.merchant));
+  const byOwner = {};
+  const allStats = new Map();
+  for (const [owner, stats] of byOwnerStats) {
+    const ranked = rank(stats).slice(0, safeLimit);
+    byOwner[owner] = { suggestions: Object.fromEntries(ranked.map(row => [row.merchant, row.value])), count: ranked.length };
+    for (const [merchant, entry] of stats) {
+      const target = allStats.get(merchant) || new Map();
+      for (const [identity, value] of entry) {
+        const current = target.get(identity) || { ...value, count: 0, latest: '' };
+        current.count += value.count;
+        if (value.latest > current.latest) current.latest = value.latest;
+        target.set(identity, current);
+      }
+      allStats.set(merchant, target);
+    }
+  }
+  const ranked = rank(allStats).slice(0, safeLimit);
+  return { suggestions: Object.fromEntries(ranked.map(row => [row.merchant, row.value])), count: ranked.length, byOwner };
+}
+
+export function buildReviewSuggestions(transactions = [], { limit = 500, accounts = [] } = {}) {
+  const safeLimit = Math.min(500, Math.max(1, Number.isSafeInteger(limit) ? limit : 500));
+  const accountOwner = new Map((accounts || []).map(account => [account.id, account.profileId ?? null]));
+  const rows = [];
   for (const transaction of transactions) {
-    if (!transaction || needsReviewTransaction(transaction)) continue;
+    if (!isExplicitCategoryChoice(transaction)) continue;
     const category = transaction.override || transaction.category;
     if (!category || category === 'Other') continue;
-    const key = reviewSuggestionKey(transaction.merchant);
-    if (!key) continue;
-    const categoryId = transaction.overrideCategoryId || transaction.categoryId || '';
-    const identity = categoryId || category;
-    let entry = stats.get(key);
-    if (!entry) { entry = new Map(); stats.set(key, entry); }
-    const current = entry.get(identity) || { name: category, id: categoryId, count: 0, latest: '' };
-    current.count += 1;
-    if (String(transaction.date || '') > current.latest) current.latest = String(transaction.date || '');
-    entry.set(identity, current);
+    const merchant = reviewSuggestionKey(transaction.merchant);
+    if (!merchant) continue;
+    rows.push({
+      merchant,
+      name: category,
+      id: transaction.overrideCategoryId || transaction.categoryId || '',
+      owner: transaction.profileId ?? accountOwner.get(transaction.accountId) ?? 'unassigned',
+      count: 1,
+      latest: String(transaction.date || '')
+    });
   }
-  const ranked = [...stats].map(([merchant, entry]) => {
-    const best = [...entry.values()].sort((a, b) => b.count - a.count || b.latest.localeCompare(a.latest) || a.name.localeCompare(b.name))[0];
-    return { merchant, name: best.name, id: best.id, count: best.count };
-  }).sort((a, b) => b.count - a.count || a.merchant.localeCompare(b.merchant)).slice(0, Math.max(1, limit));
-  return { suggestions: Object.fromEntries(ranked.map(row => [row.merchant, { name: row.name, id: row.id, count: row.count }])), count: ranked.length };
+  return summarizeReviewSuggestions(rows, { limit: safeLimit });
+}
+
+export function summarizeReviewGroups(rows = [], { month = '', limit = 100 } = {}) {
+  const safeLimit = Math.min(100, Math.max(1, Number.isSafeInteger(limit) ? limit : 100));
+  const groups = new Map();
+  let total = 0, currentMonth = 0;
+  for (const row of rows) {
+    const merchant = String(row.merchant || 'Unnamed transaction').trim() || 'Unnamed transaction';
+    const key = reviewSuggestionKey(merchant);
+    const reason = row.reason || row.reviewReason || LEGACY_REVIEW_REASON;
+    const id = key + '\u0000' + reason;
+    const inMonth = month ? String(row.date || '').slice(0, 7) === month : false;
+    total += 1;
+    if (inMonth) currentMonth += 1;
+    let entry = groups.get(id);
+    if (!entry) { entry = { merchantKey: key, merchant, reason, count: 0, currentMonth: 0 }; groups.set(id, entry); }
+    entry.count += 1;
+    if (inMonth) entry.currentMonth += 1;
+  }
+  const ranked = [...groups.values()].map(entry => ({ ...entry, earlier: entry.count - entry.currentMonth })).sort((a, b) => b.count - a.count || b.merchantKey.localeCompare(a.merchantKey) || a.reason.localeCompare(b.reason)).slice(0, safeLimit);
+  return { total, currentMonth, earlier: total - currentMonth, groups: ranked };
 }
 
 export function reviewReasonFor(transaction, { counterLeg, ambiguous = false } = {}) {

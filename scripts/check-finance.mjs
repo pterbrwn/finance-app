@@ -15,6 +15,7 @@ const { createApiClient, PENDING_OPERATIONS_KEY, readPendingOperations } = await
 const { readViewState, writeViewState } = await import('../ui/view-state.mjs');
 const { PROFILE_IDS, combinedAmountByProfile, effectiveTransactionProfile, groupByProfile, normalizeProfileId, profileMatches } = await import('../shared/profiles.mjs');
 const { commitmentForecast } = await import('../shared/commitments.mjs');
+const { filterHistorySnapshots, historyGroupSeries, netWorthHistorySeries, accountHistorySeries, latestHistoryObservation } = await import('../shared/history.mjs');
 globalThis.crypto ||= webcrypto;
 const operationPayload={revision:7,name:'Synthetic account',amount:0};
 assert.equal(canonicalOperationPayload({b:[2,1],a:true}),'{"a":true,"b":[2,1]}','operation payload serialization sorts object keys and preserves array order');
@@ -77,7 +78,7 @@ const reviewRowsFixture=[
   {id:'text-high',date:'2026-10-05',merchant:'Text high',category:'Dining',amount:500,currency:'USD',confidence:'HIGH'},
   {id:'nested-low',date:'2026-10-06',merchant:'Nested low',category:'Dining',amount:600,currency:'USD',personalFinanceCategory:{confidence:0.3}},
   {id:'text-low',date:'2026-10-07',merchant:'Text low',category:'Dining',amount:700,currency:'USD',confidence:'low'},
-  {id:'resolved-matching',date:'2026-09-30',merchant:'Legacy flagged',category:'Groceries',categoryId:'system:groceries',amount:150,currency:'USD',review:false}
+  {id:'resolved-matching',date:'2026-09-30',merchant:'Legacy flagged',category:'Groceries',categoryId:'system:groceries',amount:150,currency:'USD',review:false,categoryEditVersion:1}
 ];
 const reviewRepository=createStateRepository({get:async()=>({etag:'synthetic-review',json:async()=>({version:1,owner:'owner',revision:1,items:[],accounts:[],transactions:structuredClone(reviewRowsFixture)})}),put:async()=>({etag:'synthetic-review'})});
 const reviewCall=path=>worker.fetch(new Request('https://ledger.test/api/'+path,{headers:{'oai-authenticated-user-id':'owner'}}),{REPOSITORY:reviewRepository,LOCAL_ONLY:true});
@@ -86,7 +87,7 @@ const reasonPage=await(await reviewCall('transactions?review=true&reason='+encod
 const datedReview=await reviewCall('review-summary?from=2026-10-02&to=2026-10-03');assert.equal((await datedReview.json()).total,2,'explicit review summary date bounds restrict the counts');
 const filteredReview=await(await reviewCall('transactions?review=true&reason='+encodeURIComponent('Transfer has no matching account leg')+'&from=2026-10-01&to=2026-10-04&limit=100')).json();assert.deepEqual(filteredReview.transactions.map(row=>row.id),['unmatched-transfer']);
 const reasonTotalViaReviewPage=await(await reviewCall('transactions?review=true&limit=100')).json();assert.equal(reasonTotalViaReviewPage.total,reviewSummary.total,'review-only paging total matches the reason summary total');
-const suggestionsResponse=await reviewCall('review-suggestions');assert.equal(suggestionsResponse.status,200);const suggestionsBody=await suggestionsResponse.json();assert.deepEqual(suggestionsBody.suggestions['legacy flagged'],{name:'Groceries',id:'system:groceries',count:1},'review suggestions come from resolved transactions, not the review-only page');assert.equal(suggestionsBody.suggestions['nested low'],undefined,'unresolved transactions do not become suggestions');
+const suggestionsResponse=await reviewCall('review-suggestions');assert.equal(suggestionsResponse.status,200);const suggestionsBody=await suggestionsResponse.json();assert.equal(suggestionsBody.suggestions['legacy flagged'].name,'Groceries');assert.equal(suggestionsBody.suggestions['legacy flagged'].id,'system:groceries');assert.equal(suggestionsBody.suggestions['legacy flagged'].count,1,'review suggestions come from explicit resolved choices, not the review-only page');assert.match(suggestionsBody.suggestions['legacy flagged'].evidence,/explicit category choice/);assert.equal(suggestionsBody.suggestions['nested low'],undefined,'unresolved transactions do not become suggestions');assert.equal(suggestionsBody.suggestions['resolved row'],undefined,'provider categories without an explicit user choice do not become suggestions');
 
 const goalAccounts=[
   {id:'cash',name:'Checking',type:'depository',balance:10000,availableBalance:8000,currency:'USD',itemId:'bank',includeInReporting:true},
@@ -238,6 +239,7 @@ assert.throws(()=>parseCSV('Date,Merchant,Amount\n2026-10-01,Store,1.00,Extra'),
 assert.throws(()=>parseCSV('Date,Merchant,Amount\n2026-10-01,Store,1"2'),/quote/i);
 const mappedCSV=parseCSV('Posted On,Payee,Debit,Category\n10/25/2026,Vendor,12.50,NewTag',['Travel'],{columnMapping:{date:'Posted On',merchant:'Payee',amount:'Debit',category:'Category'},dateFormat:'MM/DD/YYYY',amountMode:'negative-spending',categoryMapping:{NewTag:'Travel'}})[0];
 assert.equal(mappedCSV.date,'2026-10-25');assert.equal(mappedCSV.amount,-1250);assert.equal(mappedCSV.category,'Travel');assert.equal(mappedCSV.sourceCategory,'NewTag');
+const stableIdMapped=parseCSV('Date,Merchant,Amount,Category\n2026-10-25,Vendor,12.50,NewTag',['Dining'],{categories:[{id:'system:dining',name:'Dining'}],categoryMapping:{NewTag:'system:dining'}})[0];assert.equal(stableIdMapped.category,'Dining');assert.equal(stableIdMapped.categoryId,'system:dining','CSV category mapping resolves stable category IDs');assert.equal(stableIdMapped.sourceCategory,'NewTag');
 const accountMappedRows=parseCSV('Date,Merchant,Amount,Category,Account\n2026-10-01,First,1.00,Shopping,Everyday Checking\n2026-10-02,Second,2.00,Groceries,Rewards Credit',['Shopping','Groceries'],{columnMapping:{account:'Account'}});assert.deepEqual(accountMappedRows.map(row=>row.accountName),['Everyday Checking','Rewards Credit'],'CSV parsing retains a separate account on each transaction');assert.throws(()=>parseCSV('Date,Merchant,Amount,Account\n2026-10-01,Missing account,1.00,',['Shopping'],{columnMapping:{account:'Account'}}),/account name/i,'blank per-row account attribution is rejected');
 assert.throws(()=>parseCSV('Date,Merchant,Amount\n2026-10-01,Store,NaN'),/amount/);
 const largeSyntheticCSV='Date,Merchant,Amount,Category\n'+Array.from({length:5000},(_,index)=>'2026-10-01,Synthetic Merchant '+index+',1.00,Shopping').join('\n');assert.equal(parseCSV(largeSyntheticCSV).length,5000,'the maximum supported import size validates with synthetic records');
@@ -371,6 +373,10 @@ try {
   const allocationCategory=(await allocationCreate.json()).category;
   const allocationPreview=await call('import-preview',{csv:'Date,Merchant,Amount,Category\n2026-10-20,Synthetic allocation row,10.00,Savings Allocation\n',account:'Synthetic allocation CSV',columnMapping:{date:'Date',merchant:'Merchant',amount:'Amount',category:'Category'}});
   assert.deepEqual((await allocationPreview.json()).unknownCategories,['Savings Allocation'],'CSV mapping cannot assign transactions to allocation-only buckets');
+  publicData=await stateSnapshot();
+  const investmentAllocationCreate=await call('category-create',{name:'Investment Funding Allocation',itemType:'allocation',budgetGroup:'Investments',amount:5000,revision:publicData.revision});assert.equal(investmentAllocationCreate.status,200);const investmentAllocationCategory=(await investmentAllocationCreate.json()).category;publicData=await stateSnapshot();
+  const investmentAllocationPreview=await call('import-preview',{csv:'Date,Merchant,Amount,Category\n2026-10-20,Synthetic investment funding,25.00,Investment Funding Allocation\n',account:'Synthetic investment allocation CSV',columnMapping:{date:'Date',merchant:'Merchant',amount:'Amount',category:'Category'}});assert.equal(investmentAllocationPreview.status,200);const investmentAllocationPreviewBody=await investmentAllocationPreview.json();assert.deepEqual(investmentAllocationPreviewBody.unknownCategories,[],'Investment allocation categories remain transaction-eligible in CSV imports');assert.equal(investmentAllocationPreviewBody.sample[0].categoryId,investmentAllocationCategory.id);
+  const idMappedPreview=await call('import-preview',{csv:'Date,Merchant,Amount,Category\n2026-10-20,Synthetic mapped CSV row,5.00,Unknown source tag\n',account:'Synthetic mapped category CSV',columnMapping:{date:'Date',merchant:'Merchant',amount:'Amount',category:'Category'},categoryMapping:{'Unknown source tag':'system:dining'}});assert.equal(idMappedPreview.status,200);const idMappedPreviewBody=await idMappedPreview.json();assert.equal(idMappedPreviewBody.sample[0].category,'Dining');assert.equal(idMappedPreviewBody.sample[0].categoryId,'system:dining','CSV unknown-category mapping posts a stable target category ID');
   publicData=await stateSnapshot();
   const categoryBudgetState=await(await call('state')).json(),createdBudgetTemplate=categoryBudgetState.budgetTemplates.find(entry=>entry.categoryId===categoryId);
   assert.deepEqual(createdBudgetTemplate,{categoryId,amount:10000,effectiveFrom:currentMonth},'new category budget starts in the current reporting month');
@@ -631,10 +637,11 @@ const browserImportFixtures=new Map([
   ["/assets/view-state.mjs",{readViewState,writeViewState}]
   ,["/assets/commitments.mjs",{commitmentForecast}]
   ,["/assets/mortgages.mjs",{amortizeFixedRate}]
+  ,["/assets/history.mjs",{filterHistorySnapshots,historyGroupSeries,netWorthHistorySeries,accountHistorySeries,latestHistoryObservation}]
 ]);
 const browserClient=client.replace(/^import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"];?\s*$/gm,(_statement,names,path)=>{
   const fixture=browserImportFixtures.get(path);assert.ok(fixture,`browser render harness has an explicit fixture for ${path}`);
-  return names.split(',').map(name=>name.trim()).filter(Boolean).map(name=>`const ${name} = __browserImports[${JSON.stringify(path)}][${JSON.stringify(name)}];`).join('\n');
+  return names.split(',').map(name=>name.trim()).filter(Boolean).map(part=>{const[original,alias]=part.split(/\s+as\s+/);return `const ${alias||original} = __browserImports[${JSON.stringify(path)}][${JSON.stringify(original)}];`;}).join('\n');
 });
 assert.ok(!/^import\s/m.test(browserClient),'all browser module imports are handled by explicit fixtures');assert.match(browserClient,/To save this complete scenario/);assert.match(browserClient,/enter 0 when none applies/i);
 assert.equal((await worker.fetch(new Request('https://ledger.test/assets/../worker/index.js'),env)).status,404);

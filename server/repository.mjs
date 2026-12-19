@@ -1,7 +1,7 @@
 import { isAllocationTransaction, transactionMatchesCategory } from '../shared/categories.mjs';
 import { addSafeCents } from '../shared/reporting.mjs';
 import { applyTransactionSplitsToRows } from '../shared/transaction-splits.mjs';
-import { needsReviewTransaction, reviewReasonLabel } from '../shared/rules.mjs';
+import { buildReviewSuggestions, needsReviewTransaction, reviewReasonLabel, summarizeReviewGroups } from '../shared/rules.mjs';
 
 export const STATE_KEY = 'finance/owner-v1.json';
 
@@ -84,10 +84,30 @@ export function createStateRepository(store) {
     throw Object.assign(new Error('Another update is in progress. Please try again.'),{status:409});
   }
 
-  async function queryTransactions({ page=1,limit=50,search='',category='',accountId='',from='',to='',review=false,reason='' }={}) {
+  function profileTransactions(state, viewProfile) {
+    const rows=state.transactions||[],accounts=state.accounts||[];
+    if(!viewProfile||viewProfile==='combined')return rows;
+    const owners=new Map(accounts.map(account=>[account.id,account.profileId??null]));
+    return rows.filter(row=>(row.profileId??owners.get(row.accountId)??null)===viewProfile);
+  }
+  async function queryTransactions({ page=1,limit=50,search='',category='',accountId='',from='',to='',review=false,reason='',viewProfile='combined' }={}) {
     const { state } = await read();
-    const matches=(state.transactions||[]).filter(row=>(!search||String(row.merchant||'').toLocaleLowerCase('en-US').includes(search.toLocaleLowerCase('en-US')))&&(!category||transactionMatchesCategory(row,category))&&(!accountId||row.accountId===accountId)&&(!from||row.date>=from)&&(!to||row.date<=to)&&(!review||needsReviewTransaction(row))&&(!reason||reviewReasonLabel(row)===reason)).sort((a,b)=>b.date.localeCompare(a.date)||a.id.localeCompare(b.id));
+    const matches=profileTransactions(state,viewProfile).filter(row=>(!search||String(row.merchant||'').toLocaleLowerCase('en-US').includes(search.toLocaleLowerCase('en-US')))&&(!category||transactionMatchesCategory(row,category))&&(!accountId||row.accountId===accountId)&&(!from||row.date>=from)&&(!to||row.date<=to)&&(!review||needsReviewTransaction(row))&&(!reason||reviewReasonLabel(row)===reason)).sort((a,b)=>b.date.localeCompare(a.date)||a.id.localeCompare(b.id));
     return {page,limit,total:matches.length,transactions:matches.slice((page-1)*limit,page*limit),revision:state.revision||0};
+  }
+  async function reviewSummary({viewProfile='combined',from='',to=''}={}){
+    const {state}=await read(),counts=new Map();
+    for(const row of profileTransactions(state,viewProfile)){if(!needsReviewTransaction(row)||(from&&row.date<from)||(to&&row.date>to))continue;const reason=reviewReasonLabel(row);counts.set(reason,(counts.get(reason)||0)+1);}
+    const byReason=[...counts].map(([reason,count])=>({reason,count})).sort((a,b)=>b.count-a.count||a.reason.localeCompare(b.reason));
+    return{total:byReason.reduce((sum,row)=>sum+row.count,0),byReason};
+  }
+  async function reviewSuggestions({viewProfile='combined',limit=500}={}){
+    const {state}=await read();
+    return buildReviewSuggestions(profileTransactions(state,viewProfile),{limit,accounts:state.accounts||[]});
+  }
+  async function reviewGroups({viewProfile='combined',from='',to='',reason='',month='',limit=100}={}){
+    const {state}=await read(),rows=profileTransactions(state,viewProfile).filter(row=>needsReviewTransaction(row)&&(!from||row.date>=from)&&(!to||row.date<=to)&&(!reason||reviewReasonLabel(row)===reason)).map(row=>({merchant:row.merchant,date:row.date,reason:reviewReasonLabel(row)}));
+    return summarizeReviewGroups(rows,{month,limit});
   }
 
   async function queryMonthSummary(month) {
@@ -104,10 +124,10 @@ export function createStateRepository(store) {
   }
 
   async function readBalanceHistory({viewProfile='combined',from='',to='',limit=5000}={}) {
-    const { state } = await read(),safeLimit=Math.min(5000,Math.max(1,Number.isSafeInteger(limit)?limit:5000));
-    return (state.balanceSheetSnapshots||[]).filter(snapshot=>(snapshot.viewProfile||'combined')===viewProfile&&(!from||snapshot.date>=from)&&(!to||snapshot.date<=to)).sort((a,b)=>String(b.date).localeCompare(String(a.date))).slice(0,safeLimit).reverse();
+    const { state } = await read(),safeLimit=Math.min(5001,Math.max(1,Number.isSafeInteger(limit)?limit:5000));
+    return (state.balanceSheetSnapshots||[]).filter(snapshot=>(snapshot.viewProfile||'combined')===viewProfile&&(!from||snapshot.date>=from)&&(!to||snapshot.date<=to)).sort((a,b)=>String(b.date).localeCompare(String(a.date))||String(b.id||'').localeCompare(String(a.id||''))).slice(0,safeLimit).reverse();
   }
-  return Object.freeze({ read, mutate, mutateWithOperation, readOperationResult, readBudgetHistory, readDashboard, readIdentity, readSyncJob, queryTransactions, queryMonthSummary, readBalanceHistory, readScenarios: async () => (await read()).state.scenarios || [] });
+  return Object.freeze({ read, mutate, mutateWithOperation, readOperationResult, readBudgetHistory, readDashboard, readIdentity, readSyncJob, queryTransactions, reviewSummary, reviewSuggestions, reviewGroups, queryMonthSummary, readBalanceHistory, readScenarios: async () => (await read()).state.scenarios || [] });
 }
 
 const repositories = new WeakMap();

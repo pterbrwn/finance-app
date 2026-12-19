@@ -1,6 +1,18 @@
 # Product improvement plan — December 2026
 
-**Status:** Implemented in the December 2026 product improvement release. The verification section below describes the gates required for each phase; all local profiles and browser cases passed on the committed candidate before activation.
+**Status:** Implemented and extended in the December 2026 releases. This document records the original phase plan and acceptance gates; deployment evidence is only valid for the exact commit and CI run recorded in `README.md`, not from a working tree or an earlier candidate.
+
+The follow-up independent review pass added and verified:
+- exact Household budget summary values from the nested household totals, stable category-ID aggregation for household planning/allowance, and reconciled Overview/Budget browser coverage;
+- genuine zero balances, missing-account/legacy-detail gaps, partial-coverage points, proportional chart dates, and no-fabrication history handling through shared `shared/history.mjs`;
+- bounded, validated balance-history API contracts with truncation metadata across JSON and SQLite;
+- explicit-only, owner-scoped, bounded review suggestions with evidence, review reason URL persistence, review reason/owner summary parity, merchant groups, and direct attention links to the review inbox;
+- stable category IDs in filters, rules, splits, and CSV imports (with legacy name-based links still accepted), including Investments allocation eligibility;
+- account-first grouping and provider attention visibility, current/paid/needs-review bill states, account-only Overview financial position, and mobile/desktop layout polish;
+- deterministic local spending trends, recurring-charge review prompts, 7/14/30-day cash-flow projections, financial progress, optional target allocations, and dismissible local insights;
+- scheduled local restore rehearsal, portable export coverage for dedicated balance history, and permanent history/insight/API/CSV/browser regressions.
+
+Remaining explicit boundaries: the React/shadcn UI remains non-authoritative at `/`; no dark-mode rewrite; no external AI/telemetry; investment balances remain recorded balance history, not returns; and generic savings allocations remain plan-only.
 
 This plan turns the December product review into a sequenced implementation plan. It starts by reviewing the proposed improvements against the current code, then gives phases with scope, data/API work, acceptance criteria, and release gates.
 

@@ -3,7 +3,7 @@ const REPLAY_SAFE_WRITE_PATHS = new Set([
   'goal', 'goal-allocation-undo',
   'income-plan', 'income-plan-reset',
   'goal-allocations', 'import', 'import-undo', 'manual-account',
-  'mortgage', 'property', 'scenario', 'scenario-budget', 'scenario-goal',
+  'mortgage', 'portfolio-targets', 'property', 'scenario', 'scenario-budget', 'scenario-goal',
   'transaction-split', 'transaction-reimbursement', 'transaction-add', 'transaction-edit', 'transaction-remove', 'transactions-review', 'commitments', 'commitment-match', 'transaction-review'
 ]);
 export const PENDING_OPERATIONS_KEY=['ledger','pending-operations','v1'].join('.');

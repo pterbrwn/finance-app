@@ -24,7 +24,7 @@ await copyFile(resolve(root,'server/repository.mjs'),resolve(root,'dist/server/r
 for (const file of ['sqlite-repository.mjs','migrations/001-initial.sql','migrations/002-monthly-budgets.sql','migrations/003-transaction-query-indexes.sql','migrations/004-budget-analytics-index.sql','migrations/005-operation-results.sql','migrations/006-budget-records.sql','migrations/007-budget-history.sql','migrations/008-household-profiles.sql','migrations/009-profile-custom-categories.sql','migrations/010-balance-history.sql']) {
   await copyFile(resolve(root,'server',file),resolve(root,'dist/server',file));
 }
-for (const file of ['categories.mjs','dates.mjs','money.mjs','investments.mjs','reporting.mjs','reconciliation.mjs','rules.mjs','statement-reconciliation.mjs','transaction-splits.mjs','commitments.mjs','budgets.mjs','budget-frequency.mjs','budget-records.mjs','operation-identity.mjs','goals.mjs','mortgages.mjs','scenarios.mjs','net-worth.mjs','profiles.mjs']) {
+for (const file of ['categories.mjs','dates.mjs','money.mjs','investments.mjs','reporting.mjs','reconciliation.mjs','rules.mjs','statement-reconciliation.mjs','transaction-splits.mjs','commitments.mjs','budgets.mjs','budget-frequency.mjs','budget-records.mjs','operation-identity.mjs','goals.mjs','mortgages.mjs','scenarios.mjs','net-worth.mjs','profiles.mjs','history.mjs','insights.mjs']) {
   await copyFile(resolve(root,'shared',file),resolve(root,'dist/shared',file));
 }
 const budgetModule=await readFile(resolve(root,'shared/budgets.mjs'),'utf8');
@@ -34,6 +34,7 @@ const datesModule=await readFile(resolve(root,'shared/dates.mjs'),'utf8');
 const mortgagesModule=await readFile(resolve(root,'shared/mortgages.mjs'),'utf8');
 const scenariosModule=await readFile(resolve(root,'shared/scenarios.mjs'),'utf8');
 const netWorthModule=await readFile(resolve(root,'shared/net-worth.mjs'),'utf8');
+const historyModule=await readFile(resolve(root,'shared/history.mjs'),'utf8');
 const commitmentsModule=await readFile(resolve(root,'shared/commitments.mjs'),'utf8');
 const browserModule=module=>module.replaceAll("from 'decimal.js'","from '/assets/decimal.mjs'").replaceAll('from "decimal.js"','from "/assets/decimal.mjs"');
 
@@ -70,7 +71,7 @@ if (reactMode || reactCutover) {
 }
 await writeFile(resolve(root,'dist/server/generated.mjs'),
   'export const BUILD_ID = '+JSON.stringify(buildId)+';\n'+
-  'export const UI_ASSETS = Object.freeze('+JSON.stringify({'/assets/app.js':client,'/assets/styles.css':css,'/assets/budgets.mjs':browserModule(budgetModule),'/assets/budget-frequency.mjs':browserModule(budgetFrequencyModule),'/assets/commitments.mjs':commitmentsModule,'/assets/dates.mjs':datesModule,'/assets/goals.mjs':browserModule(goalsModule),'/assets/mortgages.mjs':browserModule(mortgagesModule),'/assets/scenarios.mjs':browserModule(scenariosModule),'/assets/net-worth.mjs':browserModule(netWorthModule),'/assets/requests.mjs':requestsModule,'/assets/dialogs.mjs':dialogsModule,'/assets/view-state.mjs':viewStateModule,'/assets/decimal.mjs':decimalBrowserModule,...reactTextAssets})+');\n'+
+  'export const UI_ASSETS = Object.freeze('+JSON.stringify({'/assets/app.js':client,'/assets/styles.css':css,'/assets/budgets.mjs':browserModule(budgetModule),'/assets/budget-frequency.mjs':browserModule(budgetFrequencyModule),'/assets/commitments.mjs':commitmentsModule,'/assets/dates.mjs':datesModule,'/assets/goals.mjs':browserModule(goalsModule),'/assets/mortgages.mjs':browserModule(mortgagesModule),'/assets/scenarios.mjs':browserModule(scenariosModule),'/assets/net-worth.mjs':browserModule(netWorthModule),'/assets/history.mjs':historyModule,'/assets/requests.mjs':requestsModule,'/assets/dialogs.mjs':dialogsModule,'/assets/view-state.mjs':viewStateModule,'/assets/decimal.mjs':decimalBrowserModule,...reactTextAssets})+');\n'+
   'export const REACT_BINARY_ASSETS = Object.freeze('+JSON.stringify(reactBinaryAssets)+');\n'+
   'export const REACT_UI_HTML = '+JSON.stringify(reactHtml)+';\n'+
   'export const REACT_UI_CUTOVER = '+(reactCutover?'true':'false')+';\n');

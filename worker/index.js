@@ -8,11 +8,13 @@ import { cents } from '../shared/money.mjs';
 import { accountRecord, investmentHoldings, providerAccountKey } from '../shared/investments.mjs';
 import { addSafeCents, categoryFor, fromPlaid, hasLowConfidence, totals } from '../shared/reporting.mjs';
 import { applyChanges, applySyncPages } from '../shared/reconciliation.mjs';
-import { applyCategoryRules, matchingCategoryRules, refreshReviewFlags, markTransactionsReviewed, reconcileTransactionAutomation, seedDefaultCategoryRules, categoryRuleScore, needsReviewTransaction, reviewReasonLabel, buildReviewSuggestions } from '../shared/rules.mjs';
+import { applyCategoryRules, matchingCategoryRules, refreshReviewFlags, markTransactionsReviewed, reconcileTransactionAutomation, seedDefaultCategoryRules, categoryRuleScore, needsReviewTransaction, reviewReasonLabel, buildReviewSuggestions, summarizeReviewGroups } from '../shared/rules.mjs';
 import { eligibleCashAccounts, summarizeGoals } from '../shared/goals.mjs';
 import { amortizeFixedRate, compareAmortization, summarizeProperties } from '../shared/mortgages.mjs';
 import { calculateHomeScenario, SCENARIO_CALCULATION_VERSION, validateScenarioInput } from '../shared/scenarios.mjs';
 import { makeBalanceSheetSnapshot, summarizeBalanceSheet } from '../shared/net-worth.mjs';
+import { normalizeHistoryQuery } from '../shared/history.mjs';
+import { buildLocalInsights, monthKeyBefore } from '../shared/insights.mjs';
 import { calculateStatementReconciliation, statementTransactionFingerprint } from '../shared/statement-reconciliation.mjs';
 import { validateTransactionSplit, transactionReportingRows } from '../shared/transaction-splits.mjs';
 import { normalizeProfileId, effectiveTransactionProfile } from '../shared/profiles.mjs';
@@ -356,12 +358,23 @@ export function parseCSV(text, allowedCategories = CATEGORIES, options = {}) {
     if(!merchant||merchant.length>300)throw apiError('Invalid merchant at CSV row '+rowNumber+'.');
     if(mapping.account&&(!accountName||accountName.length>100))throw apiError('Enter an account name in the Account column at CSV row '+rowNumber+'.');
     if(!/^-?\d{1,9}(\.\d{1,2})?$/.test(amount))throw apiError('Use a plain amount with up to two decimal places at CSV row '+rowNumber+'.');
-    let category=sourceCategory,unknownCategory=null,storedSourceCategory=null;
-    if(!allowedCategories.includes(category)){if(categoryMapping[category]&&allowedCategories.includes(categoryMapping[category])){storedSourceCategory=category;category=categoryMapping[category];}else if(options.allowUnknownCategories){unknownCategory=category;category='Other';}else throw apiError('Unknown category at CSV row '+rowNumber+': '+category+'. Map it to an existing bucket or create that bucket first.');}
+    const choices=Array.isArray(options.categories)&&options.categories.length?options.categories:null;
+    const resolveCategory=value=>{
+      if(typeof value!=='string'||!value)return null;
+      if(choices){const byId=choices.find(choice=>choice.id===value);if(byId)return byId;const named=choices.filter(choice=>choice.name===value);if(named.length===1)return named[0];if(named.length>1)return null;return allowedCategories.includes(value)?{name:value}:null;}
+      return allowedCategories.includes(value)?{name:value}:null;
+    };
+    let resolved=resolveCategory(sourceCategory),category=resolved?.name||sourceCategory,categoryId=resolved?.id||null,unknownCategory=null,storedSourceCategory=null;
+    if(!resolved){
+      const mapped=categoryMapping[sourceCategory]?resolveCategory(categoryMapping[sourceCategory]):null;
+      if(mapped){storedSourceCategory=sourceCategory;category=mapped.name;categoryId=mapped.id||null;}
+      else if(options.allowUnknownCategories){unknownCategory=sourceCategory;category='Other';categoryId=null;}
+      else throw apiError('Unknown category at CSV row '+rowNumber+': '+sourceCategory+'. Map it to an existing bucket or create that bucket first.');
+    }
     const currency=get('currency');if(currency&&currency!=='USD')throw apiError('CSV import currently supports USD only.');
     const status=get('status').toLowerCase();if(status&&!['pending','posted'].includes(status))throw apiError('Use Posted or Pending status at CSV row '+rowNumber+'.');
     const centsAmount=Math.round(Number(amount)*100)*(amountMode==='negative-spending'?-1:1);
-    return{date,merchant,amount:centsAmount,category,pending:status==='pending',currency:'USD',...(accountName?{accountName}:{}),...(unknownCategory?{unknownCategory}:{}),...(storedSourceCategory?{sourceCategory:storedSourceCategory}:{}),sourceRow:rowNumber};
+    return{date,merchant,amount:centsAmount,category,...(categoryId?{categoryId}:{}),pending:status==='pending',currency:'USD',...(accountName?{accountName}:{}),...(unknownCategory?{unknownCategory}:{}),...(storedSourceCategory?{sourceCategory:storedSourceCategory}:{}),sourceRow:rowNumber};
   });
 }
 async function hash(text) { return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2,'0')).join(''); }
@@ -371,9 +384,10 @@ async function prepareCsvImport(input,state){
   if(typeof input.csv!=='string'||input.csv.length>1_000_000||providedName.length>100||!accountColumn&&!providedName)throw apiError('Choose a CSV under 1 MB and enter a default account name, or map an Account column.');
   const name=providedName,accountId=name?'csv:'+await hash((input.profileId||'unassigned')+'\n'+name.normalize('NFKC').toLocaleLowerCase('en-US')):null,fileId=await hash((input.profileId||'unassigned')+'\n'+(accountColumn?'csv-account-column':'csv:'+accountId)+'\n'+input.csv);
   const options={columnMapping:input.columnMapping||{},dateFormat:input.dateFormat||'YYYY-MM-DD',amountMode:input.amountMode||'positive-spending',categoryMapping:input.categoryMapping||{},allowUnknownCategories:true};
-  const importCategories=categoryCatalog(state).filter(category=>['expense','income','transfer'].includes(category.kind)&&state.budgetItemSettings?.[category.id]?.itemType!=='allocation'&&(!input.profileId||category.system||(category.profileId||'peter')===input.profileId)).map(category=>category.name);
-  const parsedRows=parseCSV(input.csv,importCategories,options),accountCache=new Map(),accounts=[];
-  const rows=await Promise.all(parsedRows.map(async row=>{
+  const importChoices=categoryCatalog(state).filter(category=>isTransactionCategory(category,state.budgetItemSettings)&&(!input.profileId||category.system||(category.profileId||'peter')===input.profileId)).map(category=>({id:category.id,name:category.name,profileId:category.profileId??null,system:!!category.system}));
+  const parsedRows=parseCSV(input.csv,[...new Set(importChoices.map(category=>category.name))],{...options,categories:importChoices}),accountCache=new Map(),accounts=[];
+  const rows=[];
+  for(const row of parsedRows){
     const accountName=row.accountName||name,key=accountName.normalize('NFKC').trim().replace(/\s+/g,' ').toLocaleLowerCase('en-US');
     if(!key)throw apiError('Choose a default account or map a non-empty Account column.');
     if(!accountCache.has(key)){
@@ -381,8 +395,8 @@ async function prepareCsvImport(input,state){
       if(matches.length>1)throw apiError('More than one saved account with this name belongs to the selected profile. Rename or review those accounts before importing this file.');
       const id=matches[0]?.id||'csv:'+await hash((input.profileId||'unassigned')+'\n'+key),resolved={id,name:matches[0]?.name||accountName};accountCache.set(key,resolved);if(!matches.length)accounts.push({id:resolved.id,name:resolved.name});
     }
-    return{...row,accountName,accountId:accountCache.get(key).id};
-  }));
+    rows.push({...row,accountName,accountId:accountCache.get(key).id});
+  }
   const unknownCategories=[...new Set(rows.map(row=>row.unknownCategory).filter(Boolean))];
   const existingBatch=(state.importBatches||[]).find(batch=>batch.id===fileId);
   const fingerprints=new Map();for(const transaction of state.transactions){const key=transactionFingerprint(transaction);if(!fingerprints.has(key))fingerprints.set(key,[]);fingerprints.get(key).push(transaction);}
@@ -610,19 +624,55 @@ export default {
       if(request.method==='GET'&&path==='/api/review-suggestions'){
         const identity=typeof repository.readIdentity==='function'?await repository.readIdentity():(await repository.read()).state;if(!hasHouseholdAccess(identity,user,env))return response({error:'This dashboard belongs to another account.'},403);
         const viewProfile=requestedViewProfile(url),limit=Math.min(500,Math.max(1,Number(url.searchParams.get('limit')||500)));if(!Number.isSafeInteger(limit))throw apiError('Choose a valid suggestion limit.');
-        const summary=typeof repository.reviewSuggestions==='function'?await repository.reviewSuggestions({viewProfile,limit}):buildReviewSuggestions(stateForProfile((await repository.read()).state,viewProfile).transactions||[],{limit});
+        let summary;if(typeof repository.reviewSuggestions==='function')summary=await repository.reviewSuggestions({viewProfile,limit});else{const scoped=stateForProfile((await repository.read()).state,viewProfile);summary=buildReviewSuggestions(scoped.transactions||[],{limit,accounts:scoped.accounts||[]});}
         return response({viewProfile,...summary});
+      }
+      if(request.method==='GET'&&path==='/api/review-groups'){
+        const identity=typeof repository.readIdentity==='function'?await repository.readIdentity():(await repository.read()).state;if(!hasHouseholdAccess(identity,user,env))return response({error:'This dashboard belongs to another account.'},403);
+        const viewProfile=requestedViewProfile(url),from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'',reason=(url.searchParams.get('reason')||'').slice(0,120),month=url.searchParams.get('month')||'',rawLimit=Number(url.searchParams.get('limit')||'12'),limit=rawLimit;if(from&&!validDateOnly(from)||to&&!validDateOnly(to)||from&&to&&from>to)throw apiError('Choose a valid review date range.');if(month&&!validMonth(month))throw apiError('Choose a valid review month.');if(!Number.isSafeInteger(limit)||limit<1||limit>100)throw apiError('Choose a valid review group limit.');
+        let summary;if(typeof repository.reviewGroups==='function')summary=await repository.reviewGroups({viewProfile,from,to,reason,month,limit});else{const scoped=stateForProfile((await repository.read()).state,viewProfile);summary=summarizeReviewGroups((scoped.transactions||[]).filter(row=>needsReviewTransaction(row)&&(!from||row.date>=from)&&(!to||row.date<=to)&&(!reason||reviewReasonLabel(row)===reason)).map(row=>({merchant:row.merchant,date:row.date,reason:reviewReasonLabel(row)})),{month,limit});}
+        return response({viewProfile,from,to,reason,month,limit,...summary});
       }
       if(request.method==='GET'&&path==='/api/balance-history'){
         const identity=typeof repository.readIdentity==='function'?await repository.readIdentity():(await repository.read()).state;if(!hasHouseholdAccess(identity,user,env))return response({error:'This dashboard belongs to another account.'},403);
-        const viewProfile=requestedViewProfile(url),from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'',rawLimit=url.searchParams.get('limit'),limit=rawLimit===null?1000:Number(rawLimit);if(from&&!validDateOnly(from)||to&&!validDateOnly(to)||from&&to&&from>to)throw apiError('Choose a valid balance history date range.');if(!Number.isSafeInteger(limit)||limit<1||limit>5000)throw apiError('Choose a valid balance history limit.');
-        let snapshots;
+        const viewProfile=requestedViewProfile(url);
+        let query;try{query=normalizeHistoryQuery({viewProfile,from:url.searchParams.get('from')||'',to:url.searchParams.get('to')||'',limit:url.searchParams.get('limit')??undefined});}catch(error){throw apiError(error.message);}
+        const {from,to,limit}=query;let snapshots;
         if(typeof repository.readBalanceHistory==='function')snapshots=await repository.readBalanceHistory({viewProfile,from,to,limit:limit+1});
-        else{const full=(await repository.read()).state,scoped=stateForProfile(full,viewProfile);snapshots=(scoped.balanceSheetSnapshots||[]).filter(snapshot=>(!from||snapshot.date>=from)&&(!to||snapshot.date<=to)).sort((a,b)=>String(b.date).localeCompare(String(a.date))).slice(0,limit+1).reverse();}
+        else{const full=(await repository.read()).state,scoped=stateForProfile(full,viewProfile);snapshots=(scoped.balanceSheetSnapshots||[]).filter(snapshot=>(!from||snapshot.date>=from)&&(!to||snapshot.date<=to)).sort((a,b)=>String(b.date).localeCompare(String(a.date))||String(b.id||'').localeCompare(String(a.id||''))).slice(0,limit+1).reverse();}
         const truncated=snapshots.length>limit;if(truncated)snapshots=snapshots.slice(snapshots.length-limit);
         return response({viewProfile,from,to,limit,truncated,snapshots});
       }
-      const budgetSummaryResponse=await handleBudgetSummaryRoute({request,path,url,repository,user,env,response,apiError,monthInReportingZone,validMonth,budgetActualsFromRows,budgetActuals,budgetRolloversFromRows,budgetRollovers,categoryCatalog,budgetTemplates,requestedViewProfile,stateForProfile,hasHouseholdAccess});
+      if(path==='/api/portfolio-targets'&&request.method==='POST'){
+        const input=await body(request),viewProfile=input.viewProfile||'combined',keys=['retirement','personal','emergency','savings'];
+        if(!['combined','peter','maddie','joint'].includes(viewProfile))throw apiError('Choose Combined Budget, Peter, Maddie, or Joint for target allocation.');
+        if(!Number.isSafeInteger(input.revision))throw apiError('Refresh this dashboard before saving target allocation.',409);
+        let targets=null;if(input.targets!==null&&input.targets!==undefined){if(typeof input.targets!=='object'||Array.isArray(input.targets))throw apiError('Enter target percentages for retirement, personal investments, emergency fund, and other savings.');const values=keys.map(key=>input.targets[key]);if(values.some(value=>!Number.isInteger(value)||value<0||value>100)||values.reduce((sum,value)=>sum+value,0)!==100)throw apiError('Target percentages must be whole numbers from 0 to 100 that total 100%.');targets=Object.fromEntries(keys.map((key,index)=>[key,values[index]]));}
+        const mutation=await mutateWithReplay(env,'portfolio-targets',input,s=>{checkRevision(s,input);s.portfolioTargets={...(s.portfolioTargets||{})};if(targets===null)delete s.portfolioTargets[viewProfile];else s.portfolioTargets[viewProfile]=targets;},(s,revision)=>({ok:true,revision,viewProfile,targets}));
+        return response(mutation.result);
+      }
+      if(request.method==='GET'&&path==='/api/insights'){
+        const insightIdentity=typeof repository.readIdentity==='function'?await repository.readIdentity():(await repository.read()).state;if(!hasHouseholdAccess(insightIdentity,user,env))return response({error:'This dashboard belongs to another account.'},403);
+        const viewProfile=requestedViewProfile(url),month=url.searchParams.get('month')||monthInReportingZone();if(!validMonth(month))throw apiError('Choose a valid reporting month.');
+        const raw=(await repository.read()).state,scoped=stateForProfile(raw,viewProfile),today=dateInReportingZone();
+        const trendEligible=month<today||Number(today.slice(8,10))>=20;
+        const summaries=trendEligible?await Promise.all([0,1,2,3].map(offset=>repository.queryMonthSummary(monthKeyBefore(month,offset),viewProfile))):[];
+        const nextMonthDate=new Date(month+'-01T12:00:00Z');nextMonthDate.setUTCMonth(nextMonthDate.getUTCMonth()+1);
+        const monthEnd=new Date(nextMonthDate.getTime()-86400000).toISOString().slice(0,10),monthStart=month+'-01';
+        const monthSummary=await repository.queryMonthSummary(month,viewProfile);
+        const scopedTransactions=(scoped.transactions||[]).filter(row=>row.date>=monthStart&&row.date<=monthEnd);
+        const untilDate=new Date(today+'T12:00:00Z');untilDate.setUTCDate(untilDate.getUTCDate()+30);
+        const forecast=commitmentForecast(scoped.commitments||[],today,untilDate.toISOString().slice(0,10),scoped.commitmentMatches||[],scoped.transactions||[]);
+        const propertySummary=summarizeProperties(scoped.properties||[],scoped.mortgages||[],scoped.accounts||[],scoped.items||[]);
+        const sheet=summarizeBalanceSheet(scoped.accounts||[],scoped.items||[],propertySummary,new Date());
+        const startingCash=sheet.includedAccounts.some(account=>account.kind==='cash')?sheet.totals.cash:null;
+        const rawSnapshots=typeof repository.readBalanceHistory==='function'?await repository.readBalanceHistory({viewProfile,limit:5000}):(scoped.balanceSheetSnapshots||[]).filter(snapshot=>(snapshot.viewProfile||'combined')===viewProfile).slice(-5000);
+        const goalSummary=summarizeGoals(scoped.goals||[],scoped.goalAllocations||[],scoped.accounts||[],scoped.items||[],new Date());
+        const actualNetCashFlow=addSafeCents(monthSummary.current.income,-monthSummary.current.spend,'Actual net cash flow');
+        const insights=buildLocalInsights({month,summaries,transactions:scoped.transactions||[],accounts:scoped.accounts||[],startingCash,forecast,fromDate:today,partial:sheet.incomplete,snapshots:rawSnapshots,goalSummary,actualNetCashFlow});
+        return response({viewProfile,revision:Number.isSafeInteger(raw.revision)?raw.revision:0,...insights});
+      }
+      const budgetSummaryResponse=await handleBudgetSummaryRoute({request,path,url,repository,user,env,response,apiError,monthInReportingZone,validMonth,budgetActualsFromRows,budgetActuals,budgetRolloversFromRows,budgetRollovers,categoryCatalog,budgetTemplates,requestedViewProfile,stateForProfile,hasHouseholdAccess,resolveBudget,resolveIncomePlan});
       if(budgetSummaryResponse)return budgetSummaryResponse;
       if(request.method==='GET'&&path==='/api/household-summary'){
         const householdIdentity=typeof repository.readIdentity==='function'?await repository.readIdentity():(await repository.read()).state;if(!hasHouseholdAccess(householdIdentity,user,env))return response({error:'This dashboard belongs to another account.'},403);
@@ -631,20 +681,21 @@ export default {
         for(const profileId of ['peter','maddie','joint']){
           const analytics=typeof repository.readBudgetAnalytics==='function'?await repository.readBudgetAnalytics(month,profileId):null;
           let full=analytics?.state||(await repository.read()).state;if((full.transactionSplits||[]).length)full=(await repository.read()).state;
-          const state=stateForProfile(full,profileId),actuals=analytics&&!(full.transactionSplits||[]).length?budgetActualsFromRows(state,analytics.currentRows):budgetActuals(state,month);
+          const state=stateForProfile(full,profileId),actuals=analytics&&!(full.transactionSplits||[]).length?budgetActualsFromRows(state,analytics.currentRows):budgetActuals(state,month),rollovers=analytics&&!(full.transactionSplits||[]).length?budgetRolloversFromRows(state,month,analytics.historicalRows):budgetRollovers(state,month);
           let actualSpending=0;for(const amount of Object.values(actuals.categories))actualSpending=addSafeCents(actualSpending,amount,'Profile actual spending');
           const plans=budgetTemplates(state),categoryIds=new Set([...plans.map(row=>row.categoryId),...Object.keys(state.monthlyBudgets||{}).map(key=>key.slice(8))]);let plannedSpending=0,hasPlan=categoryIds.size>0;
           for(const categoryId of categoryIds){const category=categoryCatalog(state).find(row=>row.id===categoryId);if(category?.kind!=='expense')continue;const resolved=resolveBudget(plans,state.monthlyBudgets||{},categoryId,month,state.monthlyBudgetSchedules||{});if(resolved.amount===null){hasPlan=false;continue;}plannedSpending=addSafeCents(plannedSpending,resolved.amount,'Profile planned spending');}
           for(const category of categoryCatalog(state).filter(row=>row.kind==='expense'&&!row.archivedAt)){
             const actual=actuals.categories[category.id]||0,resolved=resolveBudget(plans,state.monthlyBudgets||{},category.id,month,state.monthlyBudgetSchedules||{});
-            const key=normalizeCategory(category.name);categoryComparison[key]||={id:key,name:category.name,profiles:{},owners:{}};categoryComparison[key].owners[profileId]=true;
-            categoryComparison[key].profiles[profileId]={actual,planned:resolved.amount,categoryId:category.id};
+            const key=category.system?`system:${category.normalizedName||normalizeCategory(category.name)}`:category.id;
+            categoryComparison[key]||={id:key,name:category.name,system:!!category.system,profiles:{},owners:{}};categoryComparison[key].owners[profileId]=true;
+            categoryComparison[key].profiles[profileId]={actual,planned:resolved.amount,rollover:rollovers[category.id]||0,categoryId:category.id,...(category.system?{}:{profileId:category.profileId||'peter'})};
           }
           const projectedIncome=resolveIncomePlan(state.incomePlanTemplates||[],state.monthlyIncomePlans||{},month).amount;
           profiles[profileId]={actualIncome:actuals.income,projectedIncome,actualSpending,plannedSpending:hasPlan?plannedSpending:null,actualNetCashFlow:addSafeCents(actuals.income,-actualSpending,'Profile actual net cash flow'),plannedSurplus:projectedIncome!==null&&hasPlan?addSafeCents(projectedIncome,-plannedSpending,'Profile planned surplus'):null};
         }
 
-        const sum=(key)=>['peter','maddie','joint'].reduce((total,id)=>addSafeCents(total,profiles[id][key],'Household '+key),0),combinedActual=await repository.queryMonthSummary(month,'combined'),classifiedIncome=sum('actualIncome'),classifiedSpending=sum('actualSpending'),unassignedIncome=combinedActual.current.income-classifiedIncome,unassignedSpending=combinedActual.current.spend-classifiedSpending;for(const category of Object.values(categoryComparison)){let classified=0;for(const id of ['peter','maddie','joint'])classified=addSafeCents(classified,category.profiles[id]?.actual||0,'Classified category actual');const actual=combinedActual.current.categories[category.name]??classified;category.unassignedActual=actual-classified;const owners=['peter','maddie','joint'].filter(id=>category.owners[id]),planned=owners.every(id=>category.profiles[id]?.planned!==null&&category.profiles[id]?.planned!==undefined)?owners.reduce((total,id)=>addSafeCents(total,category.profiles[id].planned,'Household category plan'),0):null;category.household={actual,planned};}const known=(key)=>['peter','maddie','joint'].every(id=>profiles[id][key]!==null)?sum(key):null;
+        const sum=(key)=>['peter','maddie','joint'].reduce((total,id)=>addSafeCents(total,profiles[id][key],'Household '+key),0),combinedActual=await repository.queryMonthSummary(month,'combined'),classifiedIncome=sum('actualIncome'),classifiedSpending=sum('actualSpending'),unassignedIncome=combinedActual.current.income-classifiedIncome,unassignedSpending=combinedActual.current.spend-classifiedSpending;for(const category of Object.values(categoryComparison)){let classified=0;for(const id of ['peter','maddie','joint'])classified=addSafeCents(classified,category.profiles[id]?.actual||0,'Classified category actual');const actual=category.system?combinedActual.current.categories[category.name]??classified:classified;category.unassignedActual=category.system?actual-classified:0;const owners=['peter','maddie','joint'].filter(id=>category.owners[id]),planned=owners.every(id=>category.profiles[id]?.planned!==null&&category.profiles[id]?.planned!==undefined)?owners.reduce((total,id)=>addSafeCents(total,category.profiles[id].planned,'Household category plan'),0):null,rollover=owners.reduce((total,id)=>addSafeCents(total,category.profiles[id]?.rollover||0,'Household category rollover'),0);category.household={actual,planned,rollover};category.owners=Object.fromEntries(owners.map(id=>[id,true]));}const known=(key)=>['peter','maddie','joint'].every(id=>profiles[id][key]!==null)?sum(key):null;
         const household={actualIncome:combinedActual.current.income,projectedIncome:known('projectedIncome'),actualSpending:combinedActual.current.spend,plannedSpending:known('plannedSpending'),actualNetCashFlow:combinedActual.current.income-combinedActual.current.spend,plannedSurplus:known('plannedSurplus')};
         const raw=(await repository.read()).state,unassignedAccounts=(raw.accounts||[]).filter(row=>!row.profileId).length,unassignedTransactions=(raw.transactions||[]).filter(row=>!row.profileId&&!raw.accounts?.find(account=>account.id===row.accountId)?.profileId).length,now=Date.now(),freshness={};
         for(const profileId of ['peter','maddie','joint']){const accounts=(raw.accounts||[]).filter(account=>account.profileId===profileId),itemIds=new Set(accounts.map(account=>account.itemId).filter(Boolean)),items=(raw.items||[]).filter(item=>itemIds.has(item.id)),validSyncs=items.map(item=>Date.parse(item.lastSync||'')).filter(Number.isFinite),latest=validSyncs.length?new Date(Math.max(...validSyncs)).toISOString():null,staleProviderCount=items.filter(item=>item.error||!item.lastSync||now-Date.parse(item.lastSync)>86_400_000).length,failedProviderCount=items.filter(item=>!!item.error).length;freshness[profileId]={status:failedProviderCount?'needs-attention':staleProviderCount?'stale':items.length?'current':accounts.length?'manual-only':'no-connected-accounts',accountCount:accounts.length,providerCount:items.length,staleProviderCount,failedProviderCount,lastSuccessfulSync:latest};}
@@ -968,7 +1019,7 @@ export default {
       }
       if(path==='/api/import-preview'&&request.method==='POST'){
         const input=await body(request);if(input.profileId!==undefined&&input.profileId!==null&&!['peter','maddie','joint'].includes(input.profileId))throw apiError('Choose Peter, Maddie, Joint, or Needs ownership review for the imported account.');const preview=await prepareCsvImport(input,state);
-        return response({account:preview.name,accounts:preview.accounts.map(account=>account.name),revision:preview.revision,headers:preview.headers,rows:preview.rows.length,alreadyImported:!!preview.existingBatch,unknownCategories:preview.unknownCategories,overlapCount:preview.overlaps.length,overlaps:preview.overlaps.slice(0,20),sample:preview.rows.slice(0,10).map(({date,merchant,amount,category,accountName,unknownCategory})=>({date,merchant,amount,category,accountName,unknownCategory:unknownCategory||null}))});
+        return response({account:preview.name,accounts:preview.accounts.map(account=>account.name),revision:preview.revision,headers:preview.headers,rows:preview.rows.length,alreadyImported:!!preview.existingBatch,unknownCategories:preview.unknownCategories,overlapCount:preview.overlaps.length,overlaps:preview.overlaps.slice(0,20),sample:preview.rows.slice(0,10).map(({date,merchant,amount,category,categoryId,accountName,unknownCategory})=>({date,merchant,amount,category,categoryId:categoryId||null,accountName,unknownCategory:unknownCategory||null}))});
       }
       if(path==='/api/import'&&request.method==='POST'){
         const input=await body(request);if(input.profileId!==undefined&&input.profileId!==null&&!['peter','maddie','joint'].includes(input.profileId))throw apiError('Choose Peter, Maddie, Joint, or Needs ownership review for the imported account.');const replay=await findOperationReplay(env,state,'import',input);if(replay.found)return response(replay.response);

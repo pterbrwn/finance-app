@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { parseDailyBackupName, retainedBackupNames } from './backup-retention.mjs';
-import { sha256File, verifyRecoveryBundle } from './recovery-bundle.mjs';
+import { rehearseRecoveryBundle, sha256File } from './recovery-bundle.mjs';
 import { BUILD_ID } from '../dist/server/generated.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -79,7 +79,7 @@ export async function runScheduledBackup({ dataDir = dataDirectory, configuratio
       const manifest={version:1,createdAt:attemptedAt,buildId:typeof BUILD_ID==='string'?BUILD_ID:'unversioned',database:{file:'ledger.sqlite',sha256:await sha256File(target),schemaVersion:Number.isInteger(backupResult.schemaVersion)?backupResult.schemaVersion:null},configuration:{file:'config.json',sha256:createHash('sha256').update(configurationBytes).digest('hex')},encryption:{keyVersion:keyFingerprint?.slice(0,16)||null}};
       await writeFile(join(staging,'manifest.json'),JSON.stringify(manifest)+'\n',{mode:0o600,flag:'wx'});await chmod(join(staging,'manifest.json'),0o600);
       if(typeof faultInjection==='function')await faultInjection('before_bundle_publish');
-      await rename(staging,bundlePath);bundlePublished=true;verification=await verifyRecoveryBundle(bundlePath);bundleComplete=true;
+      await rename(staging,bundlePath);bundlePublished=true;verification=await rehearseRecoveryBundle(bundlePath);bundleComplete=true;
     }catch(error){await rm(staging,{recursive:true,force:true});throw error;}
     verifiedSuccessAt = attemptedAt;
     phase = 'retention';

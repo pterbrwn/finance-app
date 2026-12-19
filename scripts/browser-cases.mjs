@@ -7,9 +7,10 @@ import { createServer } from 'node:net';
 import { chromium } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { installConfirmResponder, confirmNext, autoConfirm, assertConfirmClean } from './confirm-responder.mjs';
+import { createSqliteRepositoryAt } from '../server/sqlite-repository.mjs';
 
 const appRoot = resolve(import.meta.dirname, '..');
-export const availableBrowserCases = Object.freeze(['sample-isolation', 'sample-transaction-filters', 'combined-budget-rollup', 'profile-two-tab', 'profile-csv-roundtrip', 'profile-account-reassignment', 'profile-goal-undo-owner-conflict', 'budget-recurring', 'budget-frequency-history', 'budget-two-tab', 'budget-empty-onboarding', 'budget-create-month', 'budget-archive-history', 'budget-history-controls', 'transaction-splits-commitments', 'manual-transaction', 'form-drafts', 'form-cancel', 'refresh-edit', 'snapshot-races', 'operation-restart', 'operation-reload-recovery', 'accessibility-tree', '__self-check-pageerror', '__self-check-assertion']);
+export const availableBrowserCases = Object.freeze(['sample-isolation', 'sample-transaction-filters', 'combined-budget-rollup', 'overview-reconciliation', 'history-insights-ui', 'profile-two-tab', 'profile-csv-roundtrip', 'profile-account-reassignment', 'profile-goal-undo-owner-conflict', 'budget-recurring', 'budget-frequency-history', 'budget-two-tab', 'budget-empty-onboarding', 'budget-create-month', 'budget-archive-history', 'budget-history-controls', 'transaction-splits-commitments', 'manual-transaction', 'form-drafts', 'form-cancel', 'refresh-edit', 'snapshot-races', 'operation-restart', 'operation-reload-recovery', 'accessibility-tree', '__self-check-pageerror', '__self-check-assertion']);
 
 function monthInChicago(date = new Date()) {
   const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', year: 'numeric', month: '2-digit' }).formatToParts(date);
@@ -184,6 +185,80 @@ export async function runBrowserCase(name) {
       await importDialog.getByRole('button',{name:'Undo this import'}).click();await importDialog.getByText('This import batch was undone.').waitFor();
       assert.deepEqual(browserErrors,[]);assert.deepEqual(consoleErrors,[]);
       console.log(`Browser case passed: sample-transaction-filters (first transaction ${firstTransactionTop}px, planned budget result ${mobileBudgetResultTop}px, populated Transactions/Budgets axe clean).`);return;
+    }
+
+    if(name==='overview-reconciliation'){
+      const month=monthInChicago();
+      const seeded=await page.evaluate(async month=>{
+        const request=async(path,input)=>{const response=await fetch('/api/'+path,{method:input===undefined?'GET':'POST',headers:input===undefined?{}:{'Content-Type':'application/json'},body:input===undefined?undefined:JSON.stringify(input)});const body=await response.json();if(!response.ok)throw new Error(path+': '+JSON.stringify(body));return body;};
+        let revision=(await request('state')).revision;
+        for(const [profileId,amount] of [['peter',10000],['maddie',20000],['joint',30000]])revision=(await request('budget',{profileId,categoryId:'system:groceries',amount,mode:'template',month,schedule:{frequency:'monthly',dueMonth:null},revision})).revision;
+        for(const [profileId,amount] of [['peter',500000],['maddie',300000],['joint',0]])revision=(await request('income-plan',{profileId,month,mode:'template',amount,revision})).revision;
+        for(const [profileId,merchant,amount] of [['peter','Synthetic groceries',50.00],['maddie','Synthetic groceries two',25.00]]){
+          const input={account:'Synthetic overview account',profileId,csv:'Date,Merchant,Amount,Category\n'+month+'-04,'+merchant+','+amount.toFixed(2)+',Groceries\n',columnMapping:{date:'Date',merchant:'Merchant',amount:'Amount',category:'Category'}};
+          const preview=await request('import-preview',input);revision=(await request('import',{...input,revision:preview.revision,confirmOverlaps:true})).revision;
+        }
+        const household=await request('household-summary?month='+month);
+        return{household};
+      },month);
+      const householdData=seeded.household,format=cents=>(cents<0?'-$':'$')+Math.abs(cents/100).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+      const plannedRows=householdData.categories.filter(category=>category.household.planned!==null),expectedAllowance=plannedRows.reduce((sum,category)=>sum+category.household.planned+(category.household.rollover||0)-category.household.actual,0);
+      assert.equal(householdData.household.plannedSurplus,740000,'synthetic household income minus plans reconciles to the saved profiles');
+      assert.equal(householdData.household.actualNetCashFlow,-7500,'synthetic household actual net cash flow reconciles to posted transactions');
+      assert.equal(expectedAllowance,52500,'household planned category allowance includes plans plus rollovers less actual spending');
+      await page.goto(`http://127.0.0.1:${port}/?page=overview&month=${month}&profile=combined`);
+      await page.locator('.overview-budget-health').waitFor();await page.locator('.metric').filter({hasText:'Category allowance left'}).locator('.value').filter({hasText:format(expectedAllowance)}).waitFor();
+      const overviewBudgetText=await page.locator('.overview-budget-health').innerText();
+      assert.ok(overviewBudgetText.includes(format(740000)),'Overview planned surplus reads the household summary totals');
+      assert.ok(overviewBudgetText.includes(format(-7500)),'Overview actual net cash flow reads the household summary totals');
+      await page.locator('[data-view="budgets"]').first().click();
+      await page.locator('.household-budget-rollup').waitFor();
+      const rollupText=await page.locator('.household-budget-rollup').innerText();
+      assert.match(rollupText,/Planned surplus if all plans are complete[\s\S]*\$7,400\.00/,'Household budget planned surplus is not replaced by Incomplete');
+      assert.match(rollupText,/Recorded actual net so far[\s\S]*-\$75\.00/,'Household budget actual net cash flow is not replaced by $0.00');
+      const groceries=page.locator('.household-budget-rollup tbody tr').filter({hasText:'Groceries'});
+      assert.equal((await groceries.locator('td').nth(3).innerText()).includes('$600.00'),true,'Household plan sums Peter, Maddie, and Joint plans');
+      assert.equal((await groceries.locator('td').nth(4).innerText()).includes('$75.00'),true,'Household actual spending sums posted transactions once');
+      assert.deepEqual(browserErrors,[],'no page errors');assert.deepEqual(consoleErrors,[],'no console errors');
+      console.log('Browser case passed: overview-reconciliation (Overview allowance and Household budget summary reconcile to API totals).');return;
+    }
+
+    if(name==='history-insights-ui'){
+      await closeChild(child);
+      const seededRepository=await createSqliteRepositoryAt(join(directory,'ledger.sqlite'));
+      await seededRepository.mutate(state=>{
+        state.revision=0;state.items=[];state.holdings=[];state.customCategories=[];state.budgets={};state.categoryRecords=[];state.budgetItemSettings={};state.budgetTemplates=[];state.monthlyBudgets={};state.incomePlanTemplates=[];state.monthlyIncomePlans={};state.goalAllocations=[];state.commitmentMatches=[];
+        state.accounts=[{id:'checking',name:'Everyday Checking',type:'depository',subtype:'checking',balance:120000,currency:'USD',manual:true,profileId:'peter',balanceAsOf:'2026-12-19'},{id:'emergency',name:'Emergency Fund',type:'depository',subtype:'savings',balance:50000,currency:'USD',manual:true,profileId:'peter',balanceAsOf:'2026-12-19'}];
+        state.transactions=['2026-09','2026-10','2026-11','2026-12'].flatMap((month,index)=>[{id:'stream-'+month,date:month+'-08',merchant:'Streaming Service',amount:index===3?1599:1399,category:'Entertainment',currency:'USD',pending:false,accountId:'checking',profileId:'peter'}]);
+        state.commitments=[{id:'rent',name:'Rent',amount:100000,frequency:'monthly',startDate:'2026-12-25',dayOfMonth:25,dueMonth:12,status:'active',profileId:'peter'}];
+        state.balanceSheetSnapshots=[
+          {id:'hist-1',date:'2026-12-17',viewProfile:'combined',source:'sync',recordedAt:'2026-12-17T12:00:00.000Z',totals:{netWorth:150000},incomplete:false,coverage:{},accounts:[{id:'checking',name:'Everyday Checking',type:'depository',subtype:'checking',amount:100000,currency:'USD',included:true},{id:'emergency',name:'Emergency Fund',type:'depository',subtype:'savings',amount:50000,currency:'USD',included:true},{id:'brokerage',name:'Personal Brokerage',type:'investment',subtype:'brokerage',amount:0,currency:'USD',included:true}]},
+          {id:'hist-2',date:'2026-12-18',viewProfile:'combined',source:'sync',recordedAt:'2026-12-18T12:00:00.000Z',totals:{netWorth:100000},incomplete:true,coverage:{unknownBalanceAccounts:1},accounts:[{id:'checking',name:'Everyday Checking',type:'depository',subtype:'checking',amount:100000,currency:'USD',included:true},{id:'emergency',name:'Emergency Fund',type:'depository',subtype:'savings',amount:null,currency:'USD',included:false,reason:'unknown balance'},{id:'brokerage',name:'Personal Brokerage',type:'investment',subtype:'brokerage',amount:0,currency:'USD',included:true}]},
+          {id:'hist-3',date:'2026-12-19',viewProfile:'combined',source:'sync',recordedAt:'2026-12-19T12:00:00.000Z',totals:{netWorth:170000},incomplete:false,coverage:{},accounts:[{id:'checking',name:'Everyday Checking',type:'depository',subtype:'checking',amount:120000,currency:'USD',included:true},{id:'emergency',name:'Emergency Fund',type:'depository',subtype:'savings',amount:50000,currency:'USD',included:true},{id:'brokerage',name:'Personal Brokerage',type:'investment',subtype:'brokerage',amount:0,currency:'USD',included:true}]}
+        ];
+      });
+      await seededRepository.close();
+      await restartServer();
+      await page.goto(`http://127.0.0.1:${port}/?page=investments&profile=combined`);
+      const historyCard=page.locator('section.card').filter({hasText:'Balance history'});await historyCard.waitFor({timeout:15000});
+      const historySummary=historyCard.locator('summary').filter({hasText:'View investment and savings history data'});await historySummary.click();
+      const historyTable=await historyCard.locator('details.chart-data').filter({hasText:'View investment and savings history data'}).innerText();
+      assert.match(historyTable,/2026-12-18[\s\S]*Unavailable/,'partial excluded balance appears as Unavailable in history table');
+      assert.match(historyTable,/Personal investments[\s\S]*\$0\.00/,'genuine zero-only balance group remains visible instead of being dropped');
+      const targetDetails=page.locator('details.target-allocation');await targetDetails.locator('summary').click();
+      for(const [key,value] of [['retirement',60],['personal',20],['emergency',10],['savings',10]])await targetDetails.locator('[name="target-'+key+'"]').fill(String(value));
+      const targetSave=page.waitForResponse(response=>response.url().endsWith('/api/portfolio-targets')&&response.request().method()==='POST');await targetDetails.getByRole('button',{name:'Save targets'}).click();assert.equal((await targetSave).status(),200,'optional target allocation saves');
+      await page.locator('#toast').filter({hasText:'Target allocation saved.'}).waitFor();
+      const mixCard=page.locator('section.card').filter({hasText:'Savings and investments mix'});await mixCard.locator('.category-list').filter({hasText:'target 10%'}).waitFor();assert.ok(await mixCard.locator('.category-bar-target').count()>=1,'saved target allocation renders markers alongside actual balances');
+      await page.goto(`http://127.0.0.1:${port}/?page=overview&profile=combined`);
+      await page.locator('.overview-position').waitFor({timeout:15000});await page.locator('.overview-insights').waitFor({timeout:15000});
+      assert.ok(await page.locator('.overview-position svg.history-chart circle[fill="#fff"]').count()>=1,'partial coverage uses hollow chart points');
+      const insightsText=await page.locator('.overview-insights').innerText();
+      assert.match(insightsText,/Streaming Service/,'deterministic recurring charge appears in local insights');
+      assert.match(insightsText,/Net worth up \$200\.00 since 2026-12-17/,'net worth progress cites observed snapshot endpoints');
+      assert.match(insightsText,/Projected recorded cash after expected bills · 7 days: \$700\.00 · 14 days: \$700\.00 · 30 days: \$700\.00/,'cash flow forecast subtracts expected bills from recorded cash and shows 7/14/30-day windows');
+      assert.deepEqual(browserErrors,[],'no page errors');assert.deepEqual(consoleErrors,[],'no console errors');
+      console.log('Browser case passed: history-insights-ui (history gaps, zero balances, partial points, recurring charges, and forecast render honestly).');return;
     }
 
     if(name==='profile-two-tab'){

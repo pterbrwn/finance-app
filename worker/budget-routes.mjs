@@ -1,3 +1,5 @@
+import { addSafeCents } from '../shared/reporting.mjs';
+import { transactionReportingRows } from '../shared/transaction-splits.mjs';
 function currentHistoryValue(state,entry){
   if(entry.recordType==='budget'&&entry.scope==='recurring'){const row=(state.budgetTemplates||[]).find(item=>item.categoryId===entry.categoryId&&item.effectiveFrom===entry.month);return row?{amount:row.amount,schedule:state.budgetTemplateSchedules?.[`${entry.categoryId}:${entry.month}`]||null}:null;}
   if(entry.recordType==='budget'&&entry.scope==='month'){const key=`${entry.month}:${entry.categoryId}`;return Object.hasOwn(state.monthlyBudgets||{},key)?{amount:state.monthlyBudgets[key],schedule:state.monthlyBudgetSchedules?.[key]||null}:null;}
@@ -8,11 +10,30 @@ function currentHistoryValue(state,entry){
 }
 
 export async function handleBudgetSummaryRoute(context) {
-  const {request,path,url,repository,user,env,response,apiError,monthInReportingZone,validMonth,budgetActualsFromRows,budgetActuals,budgetRolloversFromRows,budgetRollovers,categoryCatalog,budgetTemplates,requestedViewProfile,stateForProfile,hasHouseholdAccess}=context;
+  const {request,path,url,repository,user,env,response,apiError,monthInReportingZone,validMonth,budgetActualsFromRows,budgetActuals,budgetRolloversFromRows,budgetRollovers,categoryCatalog,budgetTemplates,requestedViewProfile,stateForProfile,hasHouseholdAccess,resolveBudget,resolveIncomePlan}=context;
   if(request.method!=='GET'||path!=='/api/budget-summary')return null;
   const month=url.searchParams.get('month')||monthInReportingZone();
   const viewProfile=requestedViewProfile(url);
   if(!validMonth(month))throw apiError('Choose a valid reporting month.');
+  if(viewProfile==='combined'&&typeof repository.read==='function'){
+    const full=(await repository.read()).state,combined=stateForProfile(full,'combined');
+    if(!hasHouseholdAccess(combined,user,env))return response({error:'This dashboard belongs to another account.'},403);
+    const catalog=categoryCatalog(combined),hasBudgetRecords=Array.isArray(full.budgetRecords)&&full.budgetRecords.length>0,profiles=['peter','maddie','joint'].map(profileId=>{const scoped=stateForProfile(full,profileId),planState=hasBudgetRecords?scoped:(profileId==='peter'?full:{});return{scoped,templates:budgetTemplates(planState),overrides:planState.monthlyBudgets||{},monthlySchedules:planState.monthlyBudgetSchedules||{},incomeTemplates:planState.incomePlanTemplates||[],incomeOverrides:planState.monthlyIncomePlans||{}};});
+    const templates=[],rollovers={};
+    // Combined rollover uses summed monthly plans from every profile and all
+    // recorded activity (including unassigned rows) exactly once.
+    const boundary=combined.budgetHistoryUnavailableBefore,start=validMonth(boundary)&&boundary<=month?boundary:month,months=[];for(let cursor=start;;){months.push(cursor);if(cursor===month)break;const[year,number]=cursor.split('-').map(Number);cursor=number===12?`${String(year+1).padStart(4,'0')}-01`:`${String(year).padStart(4,'0')}-${String(number+1).padStart(2,'0')}`;}
+    const aliases=new Map(Object.entries(combined.budgetCategoryIds||{}).map(([id,name])=>[name,id])),actualsByMonth=new Map(),settings=combined.budgetItemSettings||{};
+    for(const original of combined.transactions||[])for(const row of transactionReportingRows(combined,original)){const rowMonth=row.date?.slice(0,7);if(!validMonth(rowMonth)||rowMonth<start||rowMonth>=month||row.pending||row.currency!=='USD')continue;const overridden=typeof row.override==='string'&&row.override.length>0,name=overridden?row.override:row.category;if(name==='Income'||name==='Transfers')continue;const id=(overridden?row.overrideCategoryId:row.categoryId)||aliases.get(name);if(!id)continue;const groupedIds=Object.entries(settings).filter(([,value])=>value.itemType!=='allocation'&&(value.actualCategoryIds||[]).includes(id)).map(([bucketId])=>bucketId);for(const bucketId of new Set([id,...groupedIds])){const key=`${rowMonth}:${bucketId}`,amount=addSafeCents(actualsByMonth.get(key)||0,row.amount,'Combined historical bucket spending');actualsByMonth.set(key,amount);}}
+    const categoryPlans=(categoryId,planMonth)=>profiles.map(profile=>resolveBudget(profile.templates,profile.overrides,categoryId,planMonth,profile.monthlySchedules).amount).filter(Number.isSafeInteger);
+    const categoryPlanTotal=(categoryId,planMonth)=>{const amounts=categoryPlans(categoryId,planMonth);return amounts.length?amounts.reduce((sum,value)=>{const total=sum+value;if(!Number.isSafeInteger(total))throw apiError('Combined planned amount exceeds the supported range.');return total;},0):null;};
+    for(const category of catalog.filter(row=>['expense','allocation'].includes(row.kind))){
+      const current=categoryPlanTotal(category.id,month);if(current!==null)templates.push({categoryId:category.id,effectiveFrom:'2000-01',amount:current});
+    }
+    for(const category of catalog.filter(row=>row.kind==='expense')){let balance=0;for(const historicalMonth of months){const plan=categoryPlanTotal(category.id,historicalMonth);if(plan===null){balance=0;continue;}if(historicalMonth===month){rollovers[category.id]=balance;break;}const assigned=addSafeCents(plan,balance,'Combined bucket rollover');balance=addSafeCents(assigned,-(actualsByMonth.get(`${historicalMonth}:${category.id}`)||0),'Combined bucket rollover');}}
+    const actuals=budgetActuals(combined,month),incomeAmounts=profiles.map(profile=>resolveIncomePlan(profile.incomeTemplates,profile.incomeOverrides,month).amount).filter(Number.isSafeInteger),combinedIncome=incomeAmounts.length?incomeAmounts.reduce((sum,value)=>{const total=sum+value;if(!Number.isSafeInteger(total))throw apiError('Combined planned income exceeds the supported range.');return total;},0):null;
+    return response({month,revision:Number.isSafeInteger(combined.revision)?combined.revision:0,categories:catalog,budgetTemplates:templates,monthlyBudgets:{},monthlyBudgetSchedules:{},budgetTemplateSchedules:{},budgetItemSettings:combined.budgetItemSettings||{},budgetCategoryIds:combined.budgetCategoryIds||{},incomePlanTemplates:[],monthlyIncomePlans:combinedIncome===null?{}:{[month]:combinedIncome},monthlyBudgetOutlooks:{},budgetHistoryUnavailableBefore:combined.budgetHistoryUnavailableBefore||null,actuals,budgetRollovers:rollovers,combined:true});
+  }
   const analytics=typeof repository.readBudgetAnalytics==='function'?await repository.readBudgetAnalytics(month,viewProfile):null;
   let {state}=analytics||await repository.read();
   if((state.transactionSplits||[]).length)state=(await repository.read()).state;

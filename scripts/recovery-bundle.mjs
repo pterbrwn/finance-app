@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { createDecipheriv } from 'node:crypto';
 import { join, resolve } from 'node:path';
@@ -42,4 +43,30 @@ export async function verifyRecoveryBundle(bundlePath){
     }
   }finally{db.close();}
   return{manifest,configuration,databasePath,checks:{bundleChecksums:'verified',databaseIntegrity,tokens:tokenStatus,restoreRehearsal:'not-performed'}};
+}
+
+export async function rehearseRecoveryBundle(bundlePath){
+  const verified=await verifyRecoveryBundle(bundlePath),temporary=await mkdtemp(join(tmpdir(),'ledger-restore-rehearsal-'));
+  try{
+    await chmod(temporary,0o700);
+    const restoredPath=join(temporary,'restored.sqlite'),source=new Database(verified.databasePath,{readonly:true,fileMustExist:true});
+    try{
+      if(source.pragma('integrity_check',{simple:true})!=='ok'||source.pragma('foreign_key_check').length)throw new Error('Recovery source database failed verification before restore rehearsal.');
+      await source.backup(restoredPath);
+    }finally{source.close();}
+    const restored=new Database(restoredPath,{readonly:true,fileMustExist:true});
+    try{
+      if(restored.pragma('integrity_check',{simple:true})!=='ok'||restored.pragma('foreign_key_check').length)throw new Error('Restored database failed integrity verification during rehearsal.');
+      const sourceDb=new Database(verified.databasePath,{readonly:true,fileMustExist:true});
+      try{
+        const tables=sourceDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row=>row.name),restoredTables=restored.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row=>row.name);
+        if(JSON.stringify(tables)!==JSON.stringify(restoredTables))throw new Error('Restore rehearsal table set does not match the recovered database.');
+        for(const table of tables){
+          const expected=sourceDb.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get().count,actual=restored.prepare(`SELECT COUNT(*) AS count FROM "${table}"`).get().count;
+          if(expected!==actual)throw new Error('Restore rehearsal row count does not match the recovered database.');
+        }
+      }finally{sourceDb.close();}
+    }finally{restored.close();}
+    return{...verified,checks:{...verified.checks,restoreRehearsal:'passed'},rehearsal:{restoredAt:new Date().toISOString(),tableCount:verified.manifest.database.schemaVersion,rowChecks:'matched'}};
+  }finally{await rm(temporary,{recursive:true,force:true});}
 }

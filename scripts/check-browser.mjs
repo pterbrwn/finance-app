@@ -373,14 +373,15 @@ try{
   await page.locator('[data-view="transactions"]').first().click();
   await page.locator('#category-filter').selectOption({label:'Browser renamed category · archived'});
   await page.getByText('Synthetic bulk market',{exact:true}).waitFor();
-  assert.equal(new URL(page.url()).searchParams.get('category'),'Browser renamed category');
+  const selectedArchivedCategoryId=await page.locator('#category-filter').inputValue();assert.ok(selectedArchivedCategoryId&&selectedArchivedCategoryId!=='Browser renamed category','category filter uses the stable category identity');
+  assert.equal(new URL(page.url()).searchParams.get('category'),selectedArchivedCategoryId);
   const archivedExport=page.waitForEvent('download');await page.locator('#export').click();
   const archivedCSV=await readFile(await(await archivedExport).path(),'utf8');
   assert.match(archivedCSV,/Synthetic bulk market/,'archived category history remains exportable');
   await page.goto(`http://127.0.0.1:${port}/?page=transactions&category=${encodeURIComponent('Browser renamed category')}&profile=peter`);
   await page.locator('#category-filter').waitFor();
   await page.getByText('Synthetic bulk market',{exact:true}).waitFor();
-  assert.equal(await page.locator('#category-filter').inputValue(),'Browser renamed category','direct URLs select an archived historical category');
+  assert.equal(await page.locator('#category-filter option:checked').innerText(),'Browser renamed category · archived','legacy name-based direct URLs still select an archived historical category');
   await page.locator('[data-view="budgets"]').first().click();
   await page.reload();
   await withDialog(/Restore this category/,'accept',()=>categoryRow().getByRole('button',{name:'Restore'}).click());
