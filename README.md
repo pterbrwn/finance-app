@@ -69,7 +69,7 @@ All server start paths use the same non-blocking `flock` under the private data 
 
 ### SQLite state and recovery
 
-The deployed SQLite schema and repository use WAL, foreign keys, bounded write transactions, and the SQLite online backup API. The legacy importer checked encrypted tokens with the existing key, preserved record identities and payloads, and recorded a source checksum. A private paired JSON/config backup and a verified SQLite backup/restore rehearsal were completed before activation; the original JSON remains available as a pre-cutover recovery copy. New writes go to SQLite. Do not replace a newer database with that older JSON snapshot. Items without saved provider environment metadata remain blocked from sync until their environment is verified. The 3:00 AM local backup timer is active and the first systemd backup succeeded. The bank sync timer remains disabled.
+The deployed SQLite schema and repository use WAL, foreign keys, bounded write transactions, and the SQLite online backup API. The legacy importer checked encrypted tokens with the existing key, preserved record identities and payloads, and recorded a source checksum. A private paired JSON/config backup and a verified SQLite backup/restore rehearsal were completed before activation; the original JSON remains available as a pre-cutover recovery copy. New writes go to SQLite. Do not replace a newer database with that older JSON snapshot. Items without saved provider environment metadata remain blocked from sync until their environment is verified. The daily local backup timer and the bank sync timer are active.
 
 ## Connect banks
 
